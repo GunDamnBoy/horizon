@@ -1,0 +1,65 @@
+name: update
+# 每天上午更新一次（國防部多在 9 點多公布）。GitHub 的排程可能延後或漏掉，所以排三個時間（台北 10:43、11:27、13:07）。
+# 當天已經更新過就跳過；手動觸發一律執行。抓不到的來源沿用舊值，頁面會列出名稱。
+# 來源過期太久時，最後一步會故意失敗，GitHub 會寄信通知。
+on:
+  schedule:
+    - cron: '43 2 * * *'
+    - cron: '27 3 * * *'
+    - cron: '7 5 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+  pages: write
+concurrency:
+  group: update
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 30
+      - id: c
+        run: |
+          go=yes
+          if [ "${{ github.event_name }}" = schedule ]; then
+            n=$(git log --author=horizon-bot --since="$(TZ=Asia/Taipei date +%F)T10:00:00+08:00" --format=%h | wc -l)
+            [ "$n" -gt 0 ] && go=no
+          fi
+          echo "go=$go" >> "$GITHUB_OUTPUT"; echo "今天要更新：$go" >> "$GITHUB_STEP_SUMMARY"
+      - if: steps.c.outputs.go == 'yes'
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - if: steps.c.outputs.go == 'yes'
+        run: pip install -q pandas requests h3
+      - name: fetch and build
+        if: steps.c.outputs.go == 'yes'
+        shell: bash
+        env:
+          GFW_TOKEN: ${{ secrets.GFW_TOKEN }}
+        run: |
+          set -o pipefail
+          python update.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: commit
+        if: steps.c.outputs.go == 'yes'
+        run: |
+          git config user.name "horizon-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add db data.js
+          git diff --cached --quiet && exit 0
+          git commit -qm "update: $(TZ=Asia/Taipei date +%F)"
+          git pull --rebase -q && git push -q
+      - name: request pages rebuild
+        if: steps.c.outputs.go == 'yes'
+        run: |
+          curl -sf -X POST -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/pages/builds" && echo ok || echo "pages rebuild request failed (non-fatal)"
+      - name: stale check
+        if: steps.c.outputs.go == 'yes'
+        run: python update.py --check | tee -a "$GITHUB_STEP_SUMMARY"; exit ${PIPESTATUS[0]}
+        shell: bash

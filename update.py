@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""海天線每日更新。抓得到就更新，抓不到就沿用舊值，並把來源名稱寫進頁面。
+用法：python update.py          更新 db/ 與 data.js
+      python update.py --check  檢查各來源是否過期，過期就以失敗結束，讓 GitHub 寄信通知
+GFW_TOKEN 只從環境變數讀取，不會顯示，也不會寫進任何檔案。"""
+import csv, datetime as dt, html, io, json, os, re, sys, time, zipfile
+from concurrent.futures import ThreadPoolExecutor
+from zoneinfo import ZoneInfo
+import h3, pandas as pd, requests
+
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
+NOW = dt.datetime.now(ZoneInfo('Asia/Taipei')); TODAY = NOW.date(); DAY = dt.timedelta(1)
+WEB = requests.Session(); WEB.headers['User-Agent'] = 'horizon-dashboard/1.0 (+https://github.com/GunDamnBoy/horizon)'
+FAIL = []
+STATE = json.load(open('db/state.json')) if os.path.exists('db/state.json') else {}
+START = '2022-11-16'
+
+def get(url, tries=3, **k):
+    for i in range(tries):
+        try:
+            r = WEB.request(k.pop('method', 'GET') if i == 0 else 'POST' if 'data' in k or 'json' in k else 'GET', url, timeout=90, **k)
+            if r.status_code == 200 and r.content: return r
+            e = f'HTTP {r.status_code}'
+        except requests.RequestException as x: e = type(x).__name__
+        if i < tries - 1: time.sleep(8 * (i + 1))
+    raise RuntimeError(e)
+
+def step(name):
+    def wrap(f):
+        try: print(f'成功  {name}：{f()}', flush=True)
+        except Exception as x:
+            FAIL.append(name); print(f'失敗  {name}：{type(x).__name__} {str(x)[:140]}（沿用舊值）', flush=True)
+        return f
+    return wrap
+
+def upsert(path, new):
+    """依日期合併，新值優先；歷史不會變短。"""
+    old = pd.read_csv(path, parse_dates=['date']).set_index('date') if os.path.exists(path) else new.iloc[:0]
+    m = pd.concat([old, new]); m = m[~m.index.duplicated(keep='last')].sort_index(); m.index.name = 'date'
+    m.to_csv(path, date_format='%Y-%m-%d'); return m
+
+def load(n): return pd.read_csv(f'db/{n}.csv', parse_dates=['date']).set_index('date').sort_index()
+
+# ───── 抓資料 ─────
+def fetch():
+    @step('共機與船艦（國防部整理檔）')
+    def _():
+        t = get('https://pla-tracker.skyfaring.net/data/records.csv').text
+        n = pd.read_csv(io.StringIO(t), parse_dates=['date']); o = load('records')
+        assert {'aircraft_total', 'ships_total', 'special_event'} <= set(n.columns) and len(n) >= len(o) and n.date.max() >= o.index.max(), '欄位或筆數不對'
+        open('db/records.csv', 'w').write(t); return n.date.max().date()
+
+    @step('公務船（空軍司令部）')
+    def _():
+        t = get('https://air.mnd.gov.tw/EN/WebInfo/RSS.aspx').text; R = {}
+        for i in re.findall(r'<item>(.*?)</item>', t, re.S):
+            d = pd.to_datetime(re.search(r'<pubDate>([\d-]+)', i)[1])
+            x = re.sub(r'\s+', ' ', html.unescape(re.sub('<[^>]+>', ' ', html.unescape(i))))
+            if 'PLA activities' not in x or 'detected as of' not in x: continue
+            v = [re.search(p, x) for p in (r'(\d+)\s+sortie', r'(\d+)\s+PLAN ship', r'(\d+)\s+official ship')]
+            R[d] = [int(m[1]) if m else 0 for m in v]
+        assert len(R) >= 10, f'只讀到 {len(R)} 天'
+        return upsert('db/off.csv', pd.DataFrame(R, index=['air', 'plan', 'off']).T.sort_index()).index.max().date()
+
+    @step('匯率、利率、VIX、利差（FRED）')
+    def _():
+        for n, i in (('twd', 'DEXTAUS'), ('vix', 'VIXCLS'), ('hy', 'BAMLH0A0HYM2'), ('us10', 'DGS10')):
+            x = pd.read_csv(io.StringIO(get(f'https://fred.stlouisfed.org/graph/fredgraph.csv?id={i}&cosd=2022-10-01').text))
+            x.columns = ['date', 'v']; x['date'] = pd.to_datetime(x.date); x['v'] = pd.to_numeric(x.v, errors='coerce')
+            m = upsert(f'db/{n}.csv', x.dropna().set_index('date')); time.sleep(1)
+        return m.index.max().date()
+
+    @step('海峽通行船數（IMF PortWatch）')
+    def _():
+        for n, p in (('taiwan', 'Taiwan Strait'), ('luzon', 'Luzon Strait')):
+            q = dict(where=f"portname='{p}' AND date >= DATE '{load(n).index.max().date() - 45 * DAY}'", outFields='date,n_container,n_tanker,n_cargo,n_total,capacity', orderByFields='date', resultRecordCount=1000, f='json')
+            for k in range(7):                      # 這個服務全球共用額度，常要等一分鐘再試
+                j = get('https://services9.arcgis.com/weJ1QsnbMYJlCHdG/arcgis/rest/services/Daily_Chokepoints_Data/FeatureServer/0/query', params=q).json()
+                if j.get('features'): break
+                time.sleep(65)
+            if not j.get('features'): raise RuntimeError(j.get('error', {}).get('message', '沒有資料'))
+            x = pd.DataFrame([a['attributes'] for a in j['features']])
+            x['date'] = pd.to_datetime(x.date, unit='ms') if pd.api.types.is_numeric_dtype(x.date) else pd.to_datetime(x.date)
+            m = upsert(f'db/{n}.csv', x.set_index('date'))
+        return m.index.max().date()
+
+    @step('台指選擇權（期交所）')
+    def _():
+        r = get('https://www.taifex.com.tw/cht/3/pcRatioDown', method='POST', data=dict(queryStartDate=f'{TODAY - 27 * DAY:%Y/%m/%d}', queryEndDate=f'{TODAY:%Y/%m/%d}', down_type='')).content.decode('big5', 'ignore')
+        R = {pd.to_datetime(c[0]): [float(c[3]), float(c[6])] for c in (l.split(',') for l in r.splitlines()[1:]) if len(c) > 6 and c[0][:2] == '20'}
+        assert R, '沒有資料'
+        return upsert('db/pcr.csv', pd.DataFrame(R, index=['vol', 'oi']).T).index.max().date()
+
+    @step('外資買賣超（證交所）')
+    def _():
+        o = pd.read_csv('db/fi.csv', index_col='m'); m1 = TODAY.replace(day=1)
+        for m in ((m1 - DAY).replace(day=1), m1):
+            b = get(f'https://www.twse.com.tw/rwd/zh/fund/BFI82U?type=month&monthDate={m:%Y%m%d}&response=json').json(); time.sleep(3)
+            t = get(f'https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK?date={m:%Y%m%d}&response=json').json(); time.sleep(3)
+            if not b.get('data') or not t.get('data'):
+                if m == m1 and TODAY.day < 12: continue   # 月初還沒有交易日
+                raise RuntimeError(f'{m:%Y-%m} 沒有資料')
+            f = lambda s: float(s.replace(',', ''))
+            o.loc[f'{m:%Y-%m}'] = [round(sum(f(r[3]) for r in b['data'] if r[0].startswith('外資')) / 1e8, 2), round(sum(f(r[2]) for r in t['data']) / 1e8, 2)]
+        o.sort_index().to_csv('db/fi.csv'); return o.index.max()
+
+    @step('美中新聞風險（AI-GPR，月資料）')
+    def _():
+        o = load('gpr'); need = (TODAY.replace(day=1) - DAY).replace(day=1)
+        if o.index.max().date() >= need or (TODAY.day % 3): return f'{o.index.max():%Y-%m}，今天不用抓'
+        g = pd.read_csv(io.StringIO(get('https://www.matteoiacoviello.com/ai_gpr_files/ai_gpr_bilateral_monthly.csv').text), parse_dates=['Date']).set_index('Date')
+        x = pd.DataFrame({'gus': g[[c for c in g.columns if set(c.split('|')) == {'USA', 'China'}]].sum(axis=1)}); x.index.name = 'date'
+        return f"{upsert('db/gpr.csv', x['2022-12':]).index.max():%Y-%m}"
+
+    @step('飛機定位干擾（GPSJam）')
+    def _():
+        man = [r[0] for r in list(csv.reader(io.StringIO(get('https://gpsjam.org/data/manifest.csv').text)))[1:]]
+        o = load('gps'); miss = [d for d in man if d > str(o.index.max().date())][-30:]
+        for d in miss:
+            t = get(f'https://gpsjam.org/data/{d}-h3_4.csv').text; hx = red = g = b = 0; X = []
+            for r in csv.DictReader(io.StringIO(t)):
+                la, lo = h3.cell_to_latlng(r['hex'])
+                if not (21 <= la <= 27 and 117.5 <= lo <= 124.5): continue
+                G, B = int(r['count_good_aircraft']), int(r['count_bad_aircraft'])
+                if G + B < 3: continue
+                x = max(B - 1, 0) / (G + B); hx += 1; red += x > .1; g += G; b += B
+                X.append([round(x * 100, 1)] + [round(q, 3) for p in h3.cell_to_boundary(r['hex']) for q in (p[1], p[0])])
+            if hx < 60: continue      # 涵蓋太少，不採用
+            upsert('db/gps.csv', pd.DataFrame({'hex': hx, 'red': red, 'good': g, 'bad': b}, index=[pd.to_datetime(d)]))
+            STATE['hex'] = dict(d=d, x=X); time.sleep(1)
+        return STATE['hex']['d']
+
+    @step('中台新聞量（GDELT）')
+    def _():
+        o = load('gdelt'); a = o.index.max().date() + DAY; days = [a + i * DAY for i in range((TODAY - a).days)][-40:]
+        def one(d):
+            z = zipfile.ZipFile(io.BytesIO(get(f'http://data.gdeltproject.org/events/{d:%Y%m%d}.export.CSV.zip').content)); A, B = set(), set()
+            for l in z.read(z.namelist()[0]).decode('utf8', 'ignore').split('\n'):
+                f = l.split('\t')
+                if len(f) < 58: continue
+                A.add(f[57])
+                if {f[7], f[17]} == {'CHN', 'TWN'}: B.add(f[57])
+            return d, len(A), len(B)
+        bad = 0
+        for d in days:
+            try: r = one(d)
+            except Exception: bad += 1; continue
+            if r[1] > 1000: upsert('db/gdelt.csv', pd.DataFrame({'tot': r[1], 'm': r[2]}, index=[pd.to_datetime(d)]))
+        if days and bad == len(days): raise RuntimeError('新的日子都抓不到')
+        return load('gdelt').index.max().date()
+
+    @step('即時發電（台電）')
+    def _():
+        B = 'https://service.taipower.com.tw/data/opendata/apply/file/'
+        j = json.loads(get(B + 'd006001/001.json').content.decode('utf-8-sig')); f = {}
+        nm = {'燃氣': '天然氣', '民營電廠-燃氣': '天然氣', '民營電廠-燃煤': '燃煤', '風力': '再生能源', '水力': '再生能源', '太陽能': '再生能源', '其它再生能源': '再生能源'}
+        for r in j['aaData']:
+            m = re.search(r'\(([\d.]+)%', r['淨發電量(MW)'])
+            if '小計' in r['機組名稱'] and m: k = nm.get(r['機組類型'], r['機組類型']); f[k] = f.get(k, 0) + float(m[1])
+        assert 95 < sum(f.values()) < 105 and '天然氣' in f, f'占比合計 {sum(f.values()):.0f}%'
+        r = json.loads(get(B + 'd006020/001.json').content.decode('utf-8-sig')); res = next(float(q['fore_peak_resv_rate']) for q in r['records'] if 'fore_peak_resv_rate' in q)
+        STATE['pw'] = dict(t=j['DateTime'], mix={k: round(v, 1) for k, v in f.items() if abs(v) >= .05}, res=res); return j['DateTime']
+
+    @step('預測市場（Polymarket）')
+    def _():
+        L = []
+        for n, i in STATE['pmid']:
+            j = get(f'https://gamma-api.polymarket.com/markets/{i}').json(); L.append([n, round(float(json.loads(j['outcomePrices'])[0]) * 100, 1), round(float(j['volumeNum'])), bool(j.get('closed'))]); time.sleep(1)
+        STATE['pm'] = dict(d=str(TODAY), x=L); p = 'db/pm.csv'; new = not os.path.exists(p); had = '' if new else open(p).read()
+        with open(p, 'a') as h:
+            if new: h.write('date,market,price,volume\n')
+            for r in L:
+                if f'{TODAY},{r[0]},' not in had: h.write(f'{TODAY},{r[0]},{r[1]},{r[2]}\n')
+        return [r[1] for r in L]
+
+    @step('衛星船隻偵測（Global Fishing Watch）')
+    def _():
+        tk = os.environ.get('GFW_TOKEN', '').strip(); assert tk, '還沒設定 GFW_TOKEN'
+        e = TODAY - 4 * DAY; s = e - 60 * DAY; R = []
+        box = [[118, 21], [124, 21], [124, 27], [118, 27], [118, 21]]
+        for m in ('false', 'true'):
+            j = get('https://gateway.api.globalfishingwatch.org/v3/4wings/report', tries=4, method='POST', headers={'Authorization': 'Bearer ' + tk}, json={'geojson': {'type': 'Polygon', 'coordinates': [box]}},
+                    params={'spatial-resolution': 'LOW', 'temporal-resolution': 'DAILY', 'datasets[0]': 'public-global-sar-presence:latest', 'date-range': f'{s},{e}', 'format': 'JSON', 'filters[0]': f"matched='{m}'"}).json()
+            R += [(z['date'], float(z['lat']), float(z['lon']), m, z.get('detections') or 0) for a in j['entries'] for v in a.values() for z in (v or [])]; time.sleep(3)
+        d = pd.DataFrame(R, columns=['date', 'lat', 'lon', 'm', 'n']); d['date'] = pd.to_datetime(d.date.str[:10])
+        d = d.pivot_table(index=['date', 'lat', 'lon'], columns='m', values='n', aggfunc='sum', fill_value=0).rename(columns={'false': 'dark', 'true': 'ais'}).reset_index()
+        assert len(d) > 500 and {'dark', 'ais'} <= set(d.columns), '資料太少'
+        upsert('db/gfw_daily.csv', gfw_daily(d)); STATE['sar'] = gfw_grid(d); return STATE['sar']['e']
+
+def gfw_daily(d):
+    """每日加總，不保存單點。bad=1 是衛星比對失敗的日子（整塊緯度帶都沒有對上回報）。"""
+    g = d.groupby('date')[['dark', 'ais']].sum(); bad = set(g[g.ais == 0].index)
+    for lo in (24.5, 25, 25.5, 26):
+        n = d[(d.lat >= lo) & (d.lat < lo + .5)].groupby('date')[['dark', 'ais']].sum(); bad |= set(n[(n.dark >= 15) & (n.ais <= .06 * (n.dark + n.ais))].index)
+    z = lambda a, b, o, r: d[d.lat.between(a, b) & d.lon.between(o, r)].groupby('date').dark.sum().reindex(g.index, fill_value=0)
+    g['pm'], g['east'], g['bad'] = z(25, 26.3, 119.4, 120.6), z(22, 25.2, 121.6, 124), [int(i in bad) for i in g.index]
+    return g.astype(int)
+
+def gfw_grid(d):
+    e = d.date.max(); w = d[d.date > e - pd.Timedelta(days=30)]; b = gfw_daily(w); w = w[~w.date.isin(b[b.bad == 1].index)]
+    G = lambda k: [[round(float(o), 3), round(float(a), 3), int(v)] for (a, o), v in w.groupby(['lat', 'lon'])[k].sum().items() if v > 0]
+    return dict(s=str((e - pd.Timedelta(days=29)).date()), e=str(e.date()), dark=G('dark'), ais=G('ais'))
+
+# ───── 計算 ─────
+def build():
+    S = {}; pc = lambda r: round(float((r <= r.iloc[-1]).mean()) * 100, 1)
+    def add(n, x, w=1, d=2, line=110, since=START):
+        x = x.dropna().astype(float); r = x.rolling(w).mean().dropna()[since:]
+        S[n] = dict(v=round(float(r.iloc[-1]), d), d=str(x.index[-1].date()), p=pc(r), yr=round(float(r.asof(r.index[-1] - pd.Timedelta(days=364))), d), n=len(r), line=[round(float(q), d) for q in r.resample('W').last().dropna().iloc[-line:]]); return r
+    def lit(r, t, s):
+        """亮燈次數；中斷不到 30 天算同一次。"""
+        r = r['2022-12-01':]; on = r.index[(r >= t) if s > 0 else (r < t)]; ep = []
+        for x in on:
+            if not ep or (x - ep[-1][1]).days >= 30: ep.append([x, x])
+            ep[-1][1] = x
+        return [f'{a:%Y-%m}' for a, _ in ep]
+    R = load('records'); a, s = R.aircraft_total, R.ships_total; full = pd.date_range(R.index[0], R.index[-1])
+    ra, rs = add('air', a, 28), add('ship', s, 28); X = {n: add(n, load(n).v) for n in ('twd', 'vix', 'hy', 'us10')}
+    rt = add('ts', load('taiwan').n_total, 28); add('ls', load('luzon').n_total, 28); add('pcr', load('pcr').oi)
+    g = load('gps'); add('gps', g.bad / (g.good + g.bad) * 100, 7, 3, 60); nw = load('gdelt'); ns = nw.m / nw.tot * 1e4; rn = add('news', ns, 7, 3, 60)
+    S['news']['up'] = bool(rn.iloc[-1] > rn.iloc[-29:-1].mean()); add('gus', load('gpr').gus, 1, 1)
+    L = dict(air=lit(ra, 20, 1), ship=lit(rs, 12, 1), ts=lit(rt, 200, -1), twd=lit(X['twd'], 33.2, 1), hy=lit(X['hy'], 4, 1))
+    f = pd.read_csv('db/fi.csv', index_col='m'); r = f.net / f.tv * 100; c = r[r.index < f'{TODAY:%Y-%m}']; k = c.index[-1]
+    now = f.net.get(f'{TODAY:%Y-%m}'); S['fi'] = dict(m=k, v=round(f.net[k]), rank=int((c < c[k]).sum() + 1 if f.net[k] < 0 else (c > c[k]).sum() + 1), n=len(c), now=None if now is None else round(float(now)))
+    ev = R.special_event.fillna(''); Z = dict(N=['北部', '東北'], C=['中部', '西部'], SW=['西南', '南部'], SE=['東南'], E=['東部']); M = []
+    F = pd.DataFrame({z: ev.apply(lambda x: any(q in x for q in v)) for z, v in Z.items()}).astype(int)
+    for p, q in R.groupby(R.index.to_period('M')): M.append([str(p), int(q.aircraft_total.sum()), int(q.ships_total.sum()), len(q)] + [int(v) for v in F.loc[q.index].sum()])
+    o = load('off'); w = a.iloc[-364:].sum(), a.iloc[-728:-364].sum(), s.iloc[-364:].sum(), s.iloc[-728:-364].sum()
+    q = load('gfw_daily'); q = q[q.bad == 0]; sar = dict(STATE['sar']); W = q[sar['s']:sar['e']]; base = q['2026-05-01':]; P = lambda d: float(d.dark.sum() / (d.dark.sum() + d.ais.sum()) * 100)
+    sar |= dict(days=len(W), f=int(W.dark.sum()), t=int(W.ais.sum()), pct=round(P(W), 1), base=round(P(base), 1), pm=round(float(W.pm.sum() / W.dark.sum() * 100)), east=round(float(W.east.sum() / W.dark.sum() * 100)), ed=round(float(W.east.mean()), 1), eb=round(float(base.east.mean()), 1), mon=[[str(m), round(P(d), 1)] for m, d in q.groupby(q.index.to_period('M')) if len(d) >= 4])
+    tr = [r for r in csv.reader(open('db/trends.csv', encoding='utf-8-sig')) if r and r[0][:2] == '20'][:-1]; h = lambda x: .5 if x == '<1' else float(x)
+    D = dict(meta=dict(built=f'{NOW:%Y-%m-%d %H:%M}', fail=FAIL), months=M[-50:], air=a.reindex(full).fillna(0).astype(int).tolist(), ship=s.reindex(full).fillna(0).astype(int).tolist(), d0=str(full[0].date()), d1=str(full[-1].date()),
+             yr=[round((w[0] / w[1] - 1) * 100), round((w[2] / w[3] - 1) * 100)], off=dict(v=round(float(o.off.iloc[-28:].mean()), 1), d=str(o.index[-1].date())), s=S, lit=L,
+             news=[round(float(v), 1) for v in ns.iloc[-366:]], newsd=str(ns.index[-366:][0].date()), hex=STATE['hex']['x'], gj=dict(d=STATE['hex']['d'], n=len(STATE['hex']['x']), red=sum(x[0] > 10 for x in STATE['hex']['x']), mx=int(g.red.max()), days=len(g)),
+             pw=STATE['pw'], pm=STATE['pm']['x'], pmd=STATE['pm']['d'], sar=sar, gt=dict(d0=tr[0][0], d1=tr[-1][0], m=[h(r[1]) for r in tr], u=[h(r[2]) for r in tr], b=[h(r[3]) for r in tr]))
+    t = json.dumps(D, ensure_ascii=False, separators=(',', ':'), allow_nan=False)   # 有缺值就停，不寫壞檔
+    json.dump(STATE, open('db/state.json', 'w'), ensure_ascii=False, separators=(',', ':')); open('data.js', 'w').write('window.DATA=' + t + ';\n')
+    print('完成', D['meta'], {k: (v['v'], v.get('p')) for k, v in S.items()}, L, D['yr'])
+
+LIMIT = dict(records=4, off=4, twd=16, hy=10, taiwan=21, pcr=14, gps=6, gdelt=6, gfw_daily=16)
+def check():
+    old = [f'{n} 停在 {m}' for n, k in LIMIT.items() if (TODAY - (m := load(n).index.max().date())).days > k]
+    for n, d, k in (('台電', STATE['pw']['t'][:10], 3), ('預測市場', STATE['pm']['d'], 4)):
+        if (TODAY - dt.date.fromisoformat(d)).days > k: old.append(f'{n} 停在 {d}')
+    print('過期：' + '、'.join(old) if old else '所有來源都在期限內'); sys.exit(bool(old))
+
+if __name__ == '__main__':
+    if '--check' in sys.argv: check()
+    if '--build' not in sys.argv: fetch()
+    build()
