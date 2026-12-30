@@ -4,7 +4,12 @@
       python update.py --check  檢查各來源是否過期，過期就以失敗結束，讓 GitHub 寄信通知
 GFW_TOKEN 只從環境變數讀取，不會顯示，也不會寫進任何檔案。"""
 import csv, datetime as dt, html, io, json, os, re, sys, time, zipfile
-from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import fcntl
+import math
+import shutil
+import tempfile
+from pathlib import Path
 from zoneinfo import ZoneInfo
 import h3, pandas as pd, requests
 
@@ -12,7 +17,16 @@ os.chdir(os.path.dirname(os.path.abspath(__file__)))
 NOW = dt.datetime.now(ZoneInfo('Asia/Taipei')); TODAY = NOW.date(); DAY = dt.timedelta(1)
 WEB = requests.Session(); WEB.headers['User-Agent'] = 'horizon-dashboard/1.0 (+https://github.com/GunDamnBoy/horizon)'
 FAIL = []; N_SRC = 12
-STATE = json.load(open('db/state.json')) if os.path.exists('db/state.json') else {}
+PREVIOUS_FAILURES = []
+GPR = '美中新聞風險（AI-GPR，月資料）'
+GPS = '飛機定位干擾（GPSJam）'
+
+def read_json(path):
+    with open(path, encoding='utf8') as f:
+        return json.load(f)
+
+# The CLI reads state only after taking the lock and restoring interrupted output.
+STATE = read_json('db/state.json') if __name__ != '__main__' and Path('db/state.json').exists() else {}
 START = '2022-11-16'
 
 def get(url, tries=3, **k):
@@ -25,21 +39,149 @@ def get(url, tries=3, **k):
         if i < tries - 1: time.sleep(8 * (i + 1))
     raise RuntimeError(e)
 
+# Merge related CSVs in memory so a bad last response cannot publish half a source.
+PENDING = {}
+
+def write_csv(path, text):
+    with open(path, 'w', encoding='utf8', newline='') as f:
+        if f.write(text) != len(text):
+            raise OSError(f'{path} 寫入不完整')
+    with open(path, encoding='utf8', newline='') as f:
+        if f.read() != text:
+            raise OSError(f'{path} 回讀不符')
+
 def step(name):
     def wrap(f):
-        try: print(f'成功  {name}：{f()}', flush=True)
+        previous = STATE.copy()  # source snapshots are replaced, never mutated
+        try:
+            result = f()
+        except OSError:
+            raise
         except Exception as x:
-            FAIL.append(name); print(f'失敗  {name}：{type(x).__name__} {str(x)[:140]}（沿用舊值）', flush=True)
+            STATE.clear()
+            STATE.update(previous)
+            FAIL.append(name)
+            print(f'失敗  {name}：{type(x).__name__} {str(x)[:140]}（沿用舊值）', flush=True)
+        else:
+            for key, frame in PENDING.items():
+                write_csv(f'db/{key}.csv', frame.to_csv(date_format='%Y-%m-%d'))
+            print(f'成功  {name}：{result}', flush=True)
+        finally:
+            PENDING.clear()
         return f
     return wrap
 
-def upsert(path, new):
-    """依日期合併，新值優先；歷史不會變短。"""
-    old = pd.read_csv(path, parse_dates=['date']).set_index('date') if os.path.exists(path) else new.iloc[:0]
-    m = pd.concat([old, new]); m = m[~m.index.duplicated(keep='last')].sort_index(); m.index.name = 'date'
-    m.to_csv(path, date_format='%Y-%m-%d'); return m
+def validate_dates(dates):
+    dates = pd.DatetimeIndex(dates)
+    if dates.hasnans or dates.empty:
+        raise ValueError('日期缺失')
+    if dates.max().date() > TODAY:
+        raise ValueError(f'未來日期 {dates.max().date()}')
 
-def load(n): return pd.read_csv(f'db/{n}.csv', parse_dates=['date']).set_index('date').sort_index()
+def scan_dates(repair=False):
+    """Before computing any cursor, separate future rows from the active history."""
+    issues, rejected = [], []
+    for path in sorted(Path('db').glob('*.csv')):
+        with path.open(encoding='utf-8-sig', newline='') as f:
+            rows = list(csv.reader(f))
+        keep = []
+        for row in rows:
+            if path.stem == 'trends':
+                if not row or not row[0].startswith('20'):
+                    keep.append(row)
+                    continue
+            elif not keep:
+                keep.append(row)
+                continue
+            key = row[0] + ('-01' if path.stem == 'fi' else '')
+            if dt.date.fromisoformat(key) > TODAY:
+                issues.append(f'{path.name} 未來日期 {key}')
+                rejected.append(dict(file=path.name, row=row))
+            else:
+                keep.append(row)
+        if repair and len(keep) != len(rows):
+            with path.open('w', newline='', encoding='utf8') as f:
+                csv.writer(f, lineterminator='\n').writerows(keep)
+    for key, fields in (('hex', ['d']), ('sar', ['s', 'e']), ('pw', ['t']), ('pm', ['d'])):
+        for field in fields:
+            date = STATE[key][field][:10]
+            if dt.date.fromisoformat(date) > TODAY:
+                issues.append(f'{key} 未來日期 {date}')
+                rejected.append(dict(file='state.json', key=key, value=STATE[key]))
+                break
+    if repair and rejected:
+        # A future snapshot must be replaced by its source before publication.
+        with open('db/quarantine.jsonl', 'a', encoding='utf8') as f:
+            for obj in rejected:
+                f.write(json.dumps(obj, ensure_ascii=False) + '\n')
+        print('隔離：' + '、'.join(issues))
+    return issues
+
+# Input sanity bounds in native units. These do not define dashboard alerts.
+# Compare batches as well as individual observations: a single zero is valid
+# for counts, but an entire replacement window of zeros is not.
+BOUNDS = {
+    'records': {'aircraft_total': (0, 500), 'ships_total': (0, 100)},
+    'off': {'air': (0, 500), 'plan': (0, 100), 'off': (0, 100)},
+    'taiwan': {'n_total': (0, 1500)}, 'luzon': {'n_total': (0, 1000)},
+    'twd': {'v': (10, 60)}, 'vix': {'v': (1, 200)},
+    'hy': {'v': (0.1, 50)}, 'us10': {'v': (0.1, 25)},
+    'pcr': {'vol': (1, 2000), 'oi': (1, 2000)},
+    'gpr': {'gus': (0, 1000)}, 'gfw_daily': {'dark': (0, 10000), 'ais': (0, 10000)},
+    'gps': {'hex': (60, 1000), 'good': (1, 10000000)},
+    'gdelt': {'tot': (1001, 10000000)},
+}
+
+def validate_batch(name, new, old):
+    validate_dates(new.index)
+    if new.index.has_duplicates:
+        raise ValueError(f'{name} 日期重複')
+    for column, (lo, hi) in BOUNDS[name].items():
+        values = pd.to_numeric(new[column], errors='raise').sort_index()
+        if not values.between(lo, hi).fillna(False).all():
+            raise ValueError(f'{name}.{column} 缺值或單位異常')
+        if name in ('records', 'off', 'taiwan', 'luzon') and (values % 1 != 0).any():
+            raise ValueError(f'{name}.{column} 不是整數')
+        # An upstream rewrite can also erase an older block in a full history.
+        erased = (values == 0) & (old[column].reindex(values.index) > 0)
+        if erased.rolling(7).sum().eq(7).any():
+            raise ValueError(f'{name}.{column} 歷史連續歸零')
+        recent = values.tail(28)
+        baseline = old[column].reindex(recent.index).dropna()
+        if baseline.empty:
+            baseline = old[column].tail(28)
+        if len(recent) >= 2 and not recent.any() and baseline.any():
+            raise ValueError(f'{name}.{column} 整批歸零')
+        if len(recent) >= 7:
+            ref = baseline.mean()
+            if ref > 0 and not ref / 4 <= recent.mean() <= ref * 4:
+                raise ValueError(f'{name}.{column} 批次偏離舊值')
+        if name in ('twd', 'vix', 'hy', 'us10', 'taiwan', 'luzon'):
+            ref = old[column].tail(28).median()
+            factor = 1.5 if name == 'twd' else 5
+            value = recent.iloc[-1]
+            if value == 0 and name in ('taiwan', 'luzon'):
+                row = new.loc[recent.index[-1]]
+                if not row[['n_container', 'n_tanker', 'n_cargo', 'capacity']].any():
+                    continue
+            if ref > 0 and not ref / factor <= value <= ref * factor:
+                raise ValueError(f'{name}.{column} 最新值偏離舊值')
+
+def load(n):
+    if n in PENDING:
+        return PENDING[n]
+    return pd.read_csv(f'db/{n}.csv', parse_dates=['date']).set_index('date').sort_index()
+
+def upsert(path, new):
+    """Validate before merging. Flush only after the whole source succeeds."""
+    name = Path(path).stem
+    old = load(name)
+    validate_batch(name, new, old)
+    m = pd.concat([old, new])
+    m = m[~m.index.duplicated(keep='last')].sort_index()
+    m.index.name = 'date'
+    PENDING[name] = m
+    return m
 
 # ───── 抓資料 ─────
 def fetch():
@@ -47,8 +189,13 @@ def fetch():
     def _():
         t = get('https://pla-tracker.skyfaring.net/data/records.csv').text
         n = pd.read_csv(io.StringIO(t), parse_dates=['date']); o = load('records')
-        assert {'aircraft_total', 'ships_total', 'special_event'} <= set(n.columns) and len(n) >= len(o) and n.date.max() >= o.index.max(), '欄位或筆數不對'
-        open('db/records.csv', 'w').write(t); return n.date.max().date()
+        if not {'aircraft_total', 'ships_total', 'special_event'} <= set(n.columns):
+            raise ValueError('共機與船艦欄位不符')
+        if len(n) < len(o) or (len(o) and n.date.max() < o.index.max()):
+            raise ValueError('筆數或日期倒退')
+        validate_batch('records', n.set_index('date'), o)
+        write_csv('db/records.csv', t)
+        return n.date.max().date()
 
     @step('公務船（空軍司令部）')
     def _():
@@ -56,9 +203,13 @@ def fetch():
         for i in re.findall(r'<item>(.*?)</item>', t, re.S):
             d = pd.to_datetime(re.search(r'<pubDate>([\d-]+)', i)[1])
             x = re.sub(r'\s+', ' ', html.unescape(re.sub('<[^>]+>', ' ', html.unescape(i))))
-            if 'PLA activities' not in x or 'detected as of' not in x: continue
-            v = [re.search(p, x) for p in (r'(\d+)\s+sortie', r'(\d+)\s+PLAN ship', r'(\d+)\s+official ship')]
-            R[d] = [int(m[1]) if m else 0 for m in v]
+            if 'PLA activities' not in x:
+                continue
+            counts = [re.search(r'\b(\d+|no)\s+' + term + r's?\b', x, re.I)
+                      for term in ('sortie', 'PLAN ship', 'official ship')]
+            if 'detected as of' not in x or not all(counts):
+                raise ValueError(f'{d.date()} 公務船報告用語無法辨識')
+            R[d] = [0 if m[1].lower() == 'no' else int(m[1]) for m in counts]
         assert len(R) >= 10, f'只讀到 {len(R)} 天'
         return upsert('db/off.csv', pd.DataFrame(R, index=['air', 'plan', 'off']).T.sort_index()).index.max().date()
 
@@ -66,7 +217,12 @@ def fetch():
     def _():
         for n, i in (('twd', 'DEXTAUS'), ('vix', 'VIXCLS'), ('hy', 'BAMLH0A0HYM2'), ('us10', 'DGS10')):
             x = pd.read_csv(io.StringIO(get(f'https://fred.stlouisfed.org/graph/fredgraph.csv?id={i}&cosd=2022-10-01').text))
-            x.columns = ['date', 'v']; x['date'] = pd.to_datetime(x.date); x['v'] = pd.to_numeric(x.v, errors='coerce')
+            if list(x.columns) not in (['observation_date', i], ['DATE', i], ['date', i]):
+                raise ValueError(f'FRED 欄位不符 {i}')
+            x.columns = ['date', 'v']
+            x['date'] = pd.to_datetime(x.date, format='%Y-%m-%d')
+            x['v'] = pd.to_numeric(x.v.replace('.', None))
+            validate_dates(x.date)
             m = upsert(f'db/{n}.csv', x.dropna().set_index('date')); time.sleep(1)
         return m.index.max().date()
 
@@ -104,24 +260,44 @@ def fetch():
                 if m == m1 and TODAY.day < 12: continue   # 月初還沒有交易日
                 raise RuntimeError(f'{m:%Y-%m} 沒有資料')
             f = lambda s: float(s.replace(',', ''))
-            o.loc[f'{m:%Y-%m}'] = [round(sum(f(r[3]) for r in b['data'] if r[0].startswith('外資')) / 1e8, 2), round(sum(f(r[2]) for r in t['data']) / 1e8, 2)]
-        o.sort_index().to_csv('db/fi.csv'); return o.index.max()
+            investors = [f(r[3]) for r in b['data'] if r[0].startswith('外資')]
+            if not investors:
+                raise ValueError('找不到外資資料列')
+            o.loc[f'{m:%Y-%m}'] = [round(sum(investors) / 1e8, 2),
+                                    round(sum(f(r[2]) for r in t['data']) / 1e8, 2)]
+            net, turnover = o.loc[f'{m:%Y-%m}']
+            if not math.isfinite(net) or not math.isfinite(turnover) or turnover <= 0 or abs(net) > turnover:
+                raise ValueError('外資金額或成交值異常')
+        write_csv('db/fi.csv', o.sort_index().to_csv())
+        return o.index.max()
 
-    @step('美中新聞風險（AI-GPR，月資料）')
+    @step(GPR)
     def _():
         o = load('gpr'); need = (TODAY.replace(day=1) - DAY).replace(day=1)
-        if o.index.max().date() >= need or (TODAY.day % 3): return f'{o.index.max():%Y-%m}，今天不用抓'
+        if o.index.max().date() >= need or (TODAY.day % 3 and GPR not in PREVIOUS_FAILURES): return f'{o.index.max():%Y-%m}，今天不用抓'
         g = pd.read_csv(io.StringIO(get('https://www.matteoiacoviello.com/ai_gpr_files/ai_gpr_bilateral_monthly.csv').text), parse_dates=['Date']).set_index('Date')
-        x = pd.DataFrame({'gus': g[[c for c in g.columns if set(c.split('|')) == {'USA', 'China'}]].sum(axis=1)}); x.index.name = 'date'
+        columns = [c for c in g.columns if c in ('USA|China', 'China|USA')]
+        if not columns:
+            raise ValueError('找不到美中欄位')
+        x = g[columns].apply(pd.to_numeric).sum(axis=1, min_count=len(columns)).to_frame('gus')
+        x.index.name = 'date'
+        if GPR in PREVIOUS_FAILURES and x.index.max().date() < need:
+            raise ValueError('尚未補回上月資料')
         return f"{upsert('db/gpr.csv', x['2022-12':]).index.max():%Y-%m}"
 
-    @step('飛機定位干擾（GPSJam）')
+    @step(GPS)
     def _():
         man = [r[0] for r in list(csv.reader(io.StringIO(get('https://gpsjam.org/data/manifest.csv').text)))[1:]]
-        o = load('gps'); miss = [d for d in man if d > str(o.index.max().date())][-30:]
+        validate_dates(man)
+        last = str(load('gps').index.max().date())
+        replace_map = STATE['hex']['d'] > str(TODAY)
+        miss = sorted(d for d in man if d > last or (replace_map and d == last))[-30:]
         for d in miss:
             t = get(f'https://gpsjam.org/data/{d}-h3_4.csv').text; hx = red = g = b = 0; X = []
-            for r in csv.DictReader(io.StringIO(t)):
+            rows = csv.DictReader(io.StringIO(t))
+            if not {'hex', 'count_good_aircraft', 'count_bad_aircraft'} <= set(rows.fieldnames or ()):
+                raise ValueError('GPSJam 欄位不符')
+            for r in rows:
                 la, lo = h3.cell_to_latlng(r['hex'])
                 if not (21 <= la <= 27 and 117.5 <= lo <= 124.5): continue
                 G, B = int(r['count_good_aircraft']), int(r['count_bad_aircraft'])
@@ -131,6 +307,8 @@ def fetch():
             if hx < 60: continue      # 涵蓋太少，不採用
             upsert('db/gps.csv', pd.DataFrame({'hex': hx, 'red': red, 'good': g, 'bad': b}, index=[pd.to_datetime(d)]))
             STATE['hex'] = dict(d=d, x=X); time.sleep(1)
+        if miss and 'gps' not in PENDING and GPS in PREVIOUS_FAILURES:
+            raise ValueError('定位資料尚未補回')
         return STATE['hex']['d']
 
     @step('中台新聞量（GDELT）')
@@ -162,6 +340,7 @@ def fetch():
             if '小計' in r['機組名稱'] and m: k = nm.get(r['機組類型'], r['機組類型']); f[k] = f.get(k, 0) + float(m[1])
         assert 95 < sum(f.values()) < 105 and '天然氣' in f, f'占比合計 {sum(f.values()):.0f}%'
         r = json.loads(get(B + 'd006020/001.json').content.decode('utf-8-sig')); res = next(float(q['fore_peak_resv_rate']) for q in r['records'] if 'fore_peak_resv_rate' in q)
+        validate_dates([j['DateTime'][:10]])
         STATE['pw'] = dict(t=j['DateTime'], mix={k: round(v, 1) for k, v in f.items() if abs(v) >= .05}, res=res); return j['DateTime']
 
     @step('預測市場（Polymarket）')
@@ -169,11 +348,12 @@ def fetch():
         L = []
         for n, i in STATE['pmid']:
             j = get(f'https://gamma-api.polymarket.com/markets/{i}').json(); L.append([n, round(float(json.loads(j['outcomePrices'])[0]) * 100, 1), round(float(j['volumeNum'])), bool(j.get('closed'))]); time.sleep(1)
-        STATE['pm'] = dict(d=str(TODAY), x=L); p = 'db/pm.csv'; new = not os.path.exists(p); had = '' if new else open(p).read()
-        with open(p, 'a') as h:
-            if new: h.write('date,market,price,volume\n')
-            for r in L:
-                if f'{TODAY},{r[0]},' not in had: h.write(f'{TODAY},{r[0]},{r[1]},{r[2]}\n')
+        if not L or not any(row[1] for row in L) or any(not 0 <= row[1] <= 100 or row[2] < 0 for row in L):
+            raise ValueError('預測市場價格異常')
+        STATE['pm'] = dict(d=str(TODAY), x=L); p = 'db/pm.csv'; new = not os.path.exists(p); had = '' if new else Path(p).read_text()
+        rows = ''.join(f'{TODAY},{r[0]},{r[1]},{r[2]}\n' for r in L if f'{TODAY},{r[0]},' not in had)
+        if rows:
+            write_csv(p, ('date,market,price,volume\n' if new else had) + rows)
         return [r[1] for r in L]
 
     @step('衛星船隻偵測（Global Fishing Watch）')
@@ -184,7 +364,7 @@ def fetch():
         for m in ('false', 'true'):
             j = get('https://gateway.api.globalfishingwatch.org/v3/4wings/report', tries=4, method='POST', headers={'Authorization': 'Bearer ' + tk}, json={'geojson': {'type': 'Polygon', 'coordinates': [box]}},
                     params={'spatial-resolution': 'LOW', 'temporal-resolution': 'DAILY', 'datasets[0]': 'public-global-sar-presence:latest', 'date-range': f'{s},{e}', 'format': 'JSON', 'filters[0]': f"matched='{m}'"}).json()
-            R += [(z['date'], float(z['lat']), float(z['lon']), m, z.get('detections') or 0) for a in j['entries'] for v in a.values() for z in (v or [])]; time.sleep(3)
+            R += [(z['date'], float(z['lat']), float(z['lon']), m, int(z['detections'])) for a in j['entries'] for v in a.values() for z in (v or [])]; time.sleep(3)
         d = pd.DataFrame(R, columns=['date', 'lat', 'lon', 'm', 'n']); d['date'] = pd.to_datetime(d.date.str[:10])
         d = d.pivot_table(index=['date', 'lat', 'lon'], columns='m', values='n', aggfunc='sum', fill_value=0).rename(columns={'false': 'dark', 'true': 'ais'}).reset_index()
         assert len(d) > 500 and {'dark', 'ais'} <= set(d.columns), '資料太少'
@@ -231,32 +411,122 @@ def build():
     o = load('off'); w = a.iloc[-364:].sum(), a.iloc[-728:-364].sum(), s.iloc[-364:].sum(), s.iloc[-728:-364].sum()
     q = load('gfw_daily'); q = q[q.bad == 0]; sar = dict(STATE['sar']); W = q[sar['s']:sar['e']]; base = q['2026-05-01':]; P = lambda d: float(d.dark.sum() / (d.dark.sum() + d.ais.sum()) * 100)
     sar |= dict(days=len(W), f=int(W.dark.sum()), t=int(W.ais.sum()), pct=round(P(W), 1), base=round(P(base), 1), pm=round(float(W.pm.sum() / W.dark.sum() * 100)), east=round(float(W.east.sum() / W.dark.sum() * 100)), ed=round(float(W.east.mean()), 1), eb=round(float(base.east.mean()), 1), mon=[[str(m), round(P(d), 1)] for m, d in q.groupby(q.index.to_period('M')) if len(d) >= 4])
-    tr = [r for r in csv.reader(open('db/trends.csv', encoding='utf-8-sig')) if r and r[0][:2] == '20'][:-1]; h = lambda x: .5 if x == '<1' else float(x)
+    with open('db/trends.csv', encoding='utf-8-sig') as f:
+        tr = [r for r in csv.reader(f) if r and r[0][:2] == '20'][:-1]
+    h = lambda x: .5 if x == '<1' else float(x)
     D = dict(meta=dict(built=f'{NOW:%Y-%m-%d %H:%M}', fail=FAIL), months=M[-50:], air=a.reindex(full).fillna(0).astype(int).tolist(), ship=s.reindex(full).fillna(0).astype(int).tolist(), d0=str(full[0].date()), d1=str(full[-1].date()),
              yr=[round((w[0] / w[1] - 1) * 100), round((w[2] / w[3] - 1) * 100)], off=dict(v=round(float(o.off.iloc[-28:].mean()), 1), d=str(o.index[-1].date())), s=S, lit=L,
              news=[round(float(v), 1) for v in ns.iloc[-366:]], newsd=str(ns.index[-366:][0].date()), hex=STATE['hex']['x'], gj=dict(d=STATE['hex']['d'], n=len(STATE['hex']['x']), red=sum(x[0] > 10 for x in STATE['hex']['x']), mx=int(g.red.max()), days=len(g)),
              pw=STATE['pw'], pm=STATE['pm']['x'], pmd=STATE['pm']['d'], sar=sar, gt=dict(d0=tr[0][0], d1=tr[-1][0], m=[h(r[1]) for r in tr], u=[h(r[2]) for r in tr], b=[h(r[3]) for r in tr]))
     t = json.dumps(D, ensure_ascii=False, separators=(',', ':'), allow_nan=False)   # 有缺值就停，不寫壞檔
-    json.dump(STATE, open('db/state.json', 'w'), ensure_ascii=False, separators=(',', ':')); open('data.js', 'w').write('window.DATA=' + t + ';\n'); index(D)
-    print('完成', D['meta'], {k: (v['v'], v.get('p')) for k, v in S.items()}, L, D['yr'])
+    with open('db/state.json', 'w', encoding='utf8') as f:
+        json.dump(STATE, f, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+    with open('data.js', 'w', encoding='utf8') as f:
+        f.write('window.DATA=' + t + ';\n')
+    summary = index(D)
+    if (read_json('db/state.json') != STATE or read_json('data/index.json') != summary
+            or Path('data.js').read_text() != 'window.DATA=' + t + ';\n'
+            or summary['asof'] != str(R.index.max().date())
+            or summary['updated'] != D['meta']['built']):
+        raise ValueError('輸出驗證失敗')
+    return D['meta'], {k: (v['v'], v.get('p')) for k, v in S.items()}, L, D['yr']
 
 def index(D):
     """給每日門面（daily-desk）讀的摘要；標題規則與 app.js 的首頁標題相同。"""
-    A, B = D['yr']; S = D['s']; p = 'data/index.json'; old = json.load(open(p))['days'] if os.path.exists(p) else []
+    A, B = D['yr']; S = D['s']; p = 'data/index.json'; old = read_json(p)['days'] if os.path.exists(p) else []
     h = ('飛機少了一半' if -55 <= A <= -45 else '飛機變少' if A <= -10 else '飛機變多' if A >= 10 else '飛機沒什麼變') + '，' + (('船卻更多' if A <= -10 else '船也更多') if B >= 10 else ('船也變少' if A <= -10 else '船卻變少') if B <= -10 else '船沒什麼變')
     L = [('共機日均架次', S['air']['v'] >= 20), ('共艦與公務船日均', S['ship']['v'] >= 12), ('台灣海峽通行船數', S['ts']['v'] < 200), ('美元兌台幣', S['twd']['v'] >= 33.2), ('美國高收益債利差', S['hy']['v'] >= 4)]
     O = dict(updated=D['meta']['built'], days=[dict(date=d) for d in sorted({D['meta']['built'][:10], *(x['date'] for x in old)}, reverse=True)[:60]], headline=h, asof=D['d1'], lit=[n for n, v in L if v], lines=6, stage=STATE.get('stage', 2), sources=N_SRC, sources_ok=N_SRC - len(D['meta']['fail']),
              air=[S['air']['v'], S['air']['yr']], ship=[S['ship']['v'], S['ship']['yr']], off=D['off']['v'], ts=[S['ts']['v'], S['ts']['yr']], ls=[S['ls']['v'], S['ls']['yr']], twd=[S['twd']['v'], 33.2], hy=[S['hy']['v'], 4], gps=D['gj']['red'], dark=[D['sar']['pct'], D['sar']['base']], truce='2027-07-10')
-    os.makedirs('data', exist_ok=True); json.dump(O, open(p, 'w'), ensure_ascii=False, separators=(',', ':'))
+    if '--build' in sys.argv and old:
+        O['days'] = old  # An offline rebuild is not a new fetch.
+    os.makedirs('data', exist_ok=True)
+    with open(p, 'w', encoding='utf8') as f:
+        json.dump(O, f, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+    return O
 
 LIMIT = dict(records=4, off=4, twd=16, hy=10, taiwan=21, pcr=14, gps=6, gdelt=6, gfw_daily=16)
 def check():
-    old = [f'{n} 停在 {m}' for n, k in LIMIT.items() if (TODAY - (m := load(n).index.max().date())).days > k]
+    old = scan_dates() + [f'{n} 停在 {m}' for n, k in LIMIT.items() if (TODAY - (m := load(n).index.max().date())).days > k]
     for n, d, k in (('台電', STATE['pw']['t'][:10], 3), ('預測市場', STATE['pm']['d'], 4)):
         if (TODAY - dt.date.fromisoformat(d)).days > k: old.append(f'{n} 停在 {d}')
     print('過期：' + '、'.join(old) if old else '所有來源都在期限內'); sys.exit(bool(old))
 
+# Keep the existing paths for GitHub Pages. One journal covers all three
+# replacements. A process killed mid-publish leaves the old generation here.
+OUTPUTS = ('db', 'data.js', 'data/index.json')
+JOURNAL = Path('.horizon-rollback')
+
+def restore(work, prefix=''):
+    if not JOURNAL.exists():
+        return
+    missing = read_json(JOURNAL / 'missing.json')
+    for name in reversed(OUTPUTS):
+        saved = JOURNAL / name
+        if saved.exists():
+            if name == 'db' and Path(name).exists():
+                os.rename(name, work / (prefix + 'discarded-db'))
+            os.rename(saved, name)
+        elif name in missing:
+            Path(name).unlink(missing_ok=True)
+    os.rename(JOURNAL, work / (prefix + 'restored'))
+
+def publish(work):
+    backup = work / 'previous'
+    (backup / 'data').mkdir(parents=True)
+    missing = [name for name in OUTPUTS if not Path(name).exists()]
+    (backup / 'missing.json').write_text(json.dumps(missing))
+    Path('data').mkdir(exist_ok=True)
+    os.rename(backup, JOURNAL)
+    try:
+        for name in OUTPUTS:
+            if name == 'db':
+                os.rename(name, JOURNAL / name)
+            elif name not in missing:
+                # Leave files readable until their atomic replacement.
+                os.link(name, JOURNAL / name)
+            os.replace(work / name, name)
+        os.rename(JOURNAL, backup)
+    except BaseException:
+        restore(work)
+        raise
+
+def main():
+    global STATE
+    # Serialize writers, including recovery, without creating a tracked lock.
+    fd = os.open('.', os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if '--check' in sys.argv:
+            if JOURNAL.exists():
+                sys.exit('上次發布中斷，請重新更新')
+            STATE = read_json('db/state.json')
+            check()
+        with tempfile.TemporaryDirectory(dir='.', prefix='.horizon-') as tmp:
+            work = Path(tmp).resolve()
+            restore(work, 'prior-')
+            shutil.copytree('db', work / 'db')
+            (work / 'data').mkdir()
+            if Path('data/index.json').exists():
+                shutil.copy2('data/index.json', work / 'data/index.json')
+            if Path('data.js').exists():
+                payload = Path('data.js').read_text().strip().removeprefix('window.DATA=').removesuffix(';')
+                PREVIOUS_FAILURES[:] = json.loads(payload)['meta']['fail']
+            with contextlib.chdir(work):
+                STATE = read_json('db/state.json')
+                scan_dates(repair=True)
+                if '--build' in sys.argv:
+                    FAIL[:] = PREVIOUS_FAILURES
+                else:
+                    fetch()
+                issues = scan_dates()
+                if issues:
+                    raise ValueError('、'.join(issues))
+                result = build()
+            publish(work)
+            print('完成', *result)
+    finally:
+        os.close(fd)
+
 if __name__ == '__main__':
-    if '--check' in sys.argv: check()
-    if '--build' not in sys.argv: fetch()
-    build()
+    main()
