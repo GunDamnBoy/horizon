@@ -50,7 +50,7 @@ jobs:
         run: |
           git config user.name "horizon-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add db data.js
+          git add db data data.js
           git diff --cached --quiet && exit 0
           git commit -qm "update: $(TZ=Asia/Taipei date +%F)"
           git pull --rebase -q && git push -q

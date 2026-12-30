@@ -3,7 +3,7 @@
 台灣周邊海空活動、航運與金融市場的觀測網站。僅供內部參考，非商業用途，非投資建議。
 
 - 網站：https://gundamnboy.github.io/horizon/
-- 每日更新：GitHub Actions，台北時間上午 10:43 起。執行 `update.py`，寫入 `db/` 與 `data.js`。
+- 每日更新：GitHub Actions，台北時間上午 10:43 起。執行 `update.py`，寫入 `db/`、`data.js` 與 `data/index.json`（給每日門面讀）。
 - 抓不到的來源沿用舊值，頁尾會列出名稱。過期太久時，工作流程會以失敗結束，GitHub 會寄信。
 - 衛星船隻偵測要在 Settings → Secrets → Actions 設定 `GFW_TOKEN`。沒有設定時沿用舊資料。
 - 手動更新：`db/trends.csv`（Google 搜尋趨勢下載檔），以及 `index.html` 裡標有日期的研判。

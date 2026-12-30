@@ -11,7 +11,7 @@ import h3, pandas as pd, requests
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 NOW = dt.datetime.now(ZoneInfo('Asia/Taipei')); TODAY = NOW.date(); DAY = dt.timedelta(1)
 WEB = requests.Session(); WEB.headers['User-Agent'] = 'horizon-dashboard/1.0 (+https://github.com/GunDamnBoy/horizon)'
-FAIL = []
+FAIL = []; N_SRC = 12
 STATE = json.load(open('db/state.json')) if os.path.exists('db/state.json') else {}
 START = '2022-11-16'
 
@@ -237,8 +237,17 @@ def build():
              news=[round(float(v), 1) for v in ns.iloc[-366:]], newsd=str(ns.index[-366:][0].date()), hex=STATE['hex']['x'], gj=dict(d=STATE['hex']['d'], n=len(STATE['hex']['x']), red=sum(x[0] > 10 for x in STATE['hex']['x']), mx=int(g.red.max()), days=len(g)),
              pw=STATE['pw'], pm=STATE['pm']['x'], pmd=STATE['pm']['d'], sar=sar, gt=dict(d0=tr[0][0], d1=tr[-1][0], m=[h(r[1]) for r in tr], u=[h(r[2]) for r in tr], b=[h(r[3]) for r in tr]))
     t = json.dumps(D, ensure_ascii=False, separators=(',', ':'), allow_nan=False)   # 有缺值就停，不寫壞檔
-    json.dump(STATE, open('db/state.json', 'w'), ensure_ascii=False, separators=(',', ':')); open('data.js', 'w').write('window.DATA=' + t + ';\n')
+    json.dump(STATE, open('db/state.json', 'w'), ensure_ascii=False, separators=(',', ':')); open('data.js', 'w').write('window.DATA=' + t + ';\n'); index(D)
     print('完成', D['meta'], {k: (v['v'], v.get('p')) for k, v in S.items()}, L, D['yr'])
+
+def index(D):
+    """給每日門面（daily-desk）讀的摘要；標題規則與 app.js 的首頁標題相同。"""
+    A, B = D['yr']; S = D['s']; p = 'data/index.json'; old = json.load(open(p))['days'] if os.path.exists(p) else []
+    h = ('飛機少了一半' if -55 <= A <= -45 else '飛機變少' if A <= -10 else '飛機變多' if A >= 10 else '飛機沒什麼變') + '，' + (('船卻更多' if A <= -10 else '船也更多') if B >= 10 else ('船也變少' if A <= -10 else '船卻變少') if B <= -10 else '船沒什麼變')
+    L = [('共機日均架次', S['air']['v'] >= 20), ('共艦與公務船日均', S['ship']['v'] >= 12), ('台灣海峽通行船數', S['ts']['v'] < 200), ('美元兌台幣', S['twd']['v'] >= 33.2), ('美國高收益債利差', S['hy']['v'] >= 4)]
+    O = dict(updated=D['meta']['built'], days=[dict(date=d) for d in sorted({D['meta']['built'][:10], *(x['date'] for x in old)}, reverse=True)[:60]], headline=h, asof=D['d1'], lit=[n for n, v in L if v], lines=6, stage=STATE.get('stage', 2), sources=N_SRC, sources_ok=N_SRC - len(D['meta']['fail']),
+             air=[S['air']['v'], S['air']['yr']], ship=[S['ship']['v'], S['ship']['yr']], off=D['off']['v'], ts=[S['ts']['v'], S['ts']['yr']], ls=[S['ls']['v'], S['ls']['yr']], twd=[S['twd']['v'], 33.2], hy=[S['hy']['v'], 4], gps=D['gj']['red'], dark=[D['sar']['pct'], D['sar']['base']], truce='2027-07-10')
+    os.makedirs('data', exist_ok=True); json.dump(O, open(p, 'w'), ensure_ascii=False, separators=(',', ':'))
 
 LIMIT = dict(records=4, off=4, twd=16, hy=10, taiwan=21, pcr=14, gps=6, gdelt=6, gfw_daily=16)
 def check():
