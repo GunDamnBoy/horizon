@@ -72,15 +72,18 @@ def fetch():
 
     @step('海峽通行船數（IMF PortWatch）')
     def _():
-        for n, p in (('taiwan', 'Taiwan Strait'), ('luzon', 'Luzon Strait')):
-            q = dict(where=f"portname='{p}' AND date >= DATE '{load(n).index.max().date() - 45 * DAY}'", outFields='date,n_container,n_tanker,n_cargo,n_total,capacity', orderByFields='date', resultRecordCount=1000, f='json')
-            for k in range(7):                      # 這個服務全球共用額度，常要等一分鐘再試
-                j = get('https://services9.arcgis.com/weJ1QsnbMYJlCHdG/arcgis/rest/services/Daily_Chokepoints_Data/FeatureServer/0/query', params=q).json()
-                if j.get('features'): break
-                time.sleep(65)
-            if not j.get('features'): raise RuntimeError(j.get('error', {}).get('message', '沒有資料'))
-            x = pd.DataFrame([a['attributes'] for a in j['features']])
-            x['date'] = pd.to_datetime(x.date, unit='ms') if pd.api.types.is_numeric_dtype(x.date) else pd.to_datetime(x.date)
+        C = ['date', 'n_container', 'n_tanker', 'n_cargo', 'n_total', 'capacity']; P = dict(taiwan='Taiwan Strait', luzon='Luzon Strait')
+        def query(n, p):
+            j = get('https://services9.arcgis.com/weJ1QsnbMYJlCHdG/arcgis/rest/services/Daily_Chokepoints_Data/FeatureServer/0/query',
+                    params=dict(where=f"portname='{p}' AND date >= DATE '{load(n).index.max().date() - 45 * DAY}'", outFields=','.join(C), orderByFields='date', resultRecordCount=1000, f='json')).json()
+            return pd.DataFrame([a['attributes'] for a in j['features']])[C]
+        try: X = {n: query(n, p) for n, p in P.items()}
+        except (KeyError, RuntimeError):            # 查詢額度全球共用，常塞車；改下載整份 CSV（約 9 MB）
+            t = get('https://hub.arcgis.com/api/v3/datasets/3da2b9ca97684916b75c4013f95d18ab_0/downloads/data?format=csv&spatialRefId=4326&where=1%3D1').content
+            a = pd.read_csv(io.BytesIO(t), encoding='utf-8-sig'); X = {n: a[a.portname == p][C] for n, p in P.items()}
+        for n, x in X.items():
+            x = x.copy(); x['date'] = pd.to_datetime(x.date, unit='ms') if pd.api.types.is_numeric_dtype(x.date) else pd.to_datetime(x.date.str[:10])
+            assert len(x) >= 20, '筆數太少'
             m = upsert(f'db/{n}.csv', x.set_index('date'))
         return m.index.max().date()
 
