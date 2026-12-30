@@ -55,9 +55,10 @@ def step(name):
         previous = STATE.copy()  # source snapshots are replaced, never mutated
         try:
             result = f()
-        except OSError:
-            raise
         except Exception as x:
+            # requests 的例外（含回傳網頁時的 JSON 解析錯誤）也是 OSError 的子類別，屬於來源失敗。
+            if isinstance(x, OSError) and not isinstance(x, requests.RequestException):
+                raise
             STATE.clear()
             STATE.update(previous)
             FAIL.append(name)
@@ -121,8 +122,8 @@ def scan_dates(repair=False):
 # Compare batches as well as individual observations: a single zero is valid
 # for counts, but an entire replacement window of zeros is not.
 BOUNDS = {
-    'records': {'aircraft_total': (0, 500), 'ships_total': (0, 100)},
-    'off': {'air': (0, 500), 'plan': (0, 100), 'off': (0, 100)},
+    'records': {'aircraft_total': (0, 2000), 'ships_total': (0, 500)},
+    'off': {'air': (0, 2000), 'plan': (0, 500), 'off': (0, 500)},
     'taiwan': {'n_total': (0, 1500)}, 'luzon': {'n_total': (0, 1000)},
     'twd': {'v': (10, 60)}, 'vix': {'v': (1, 200)},
     'hy': {'v': (0.1, 50)}, 'us10': {'v': (0.1, 25)},
@@ -152,17 +153,23 @@ def validate_batch(name, new, old):
             baseline = old[column].tail(28)
         if len(recent) >= 2 and not recent.any() and baseline.any():
             raise ValueError(f'{name}.{column} 整批歸零')
-        if len(recent) >= 7:
+        # 有重疊日期時只比同一天的新舊值，新增的日子可能是真的大幅變動。
+        overlap = recent.reindex(baseline.index).dropna()
+        compared = recent if overlap.empty else overlap
+        if len(compared) >= 7:
             ref = baseline.mean()
-            if ref > 0 and not ref / 4 <= recent.mean() <= ref * 4:
+            if ref > 0 and not ref / 4 <= compared.mean() <= ref * 4:
                 raise ValueError(f'{name}.{column} 批次偏離舊值')
         if name in ('twd', 'vix', 'hy', 'us10', 'taiwan', 'luzon'):
             ref = old[column].tail(28).median()
             factor = 1.5 if name == 'twd' else 5
             value = recent.iloc[-1]
-            if value == 0 and name in ('taiwan', 'luzon'):
+            if name in ('taiwan', 'luzon') and value < ref:
+                # 封鎖或颱風會讓通行量真的驟降。分項與總數相符就採用，不當成單位錯誤。
                 row = new.loc[recent.index[-1]]
-                if not row[['n_container', 'n_tanker', 'n_cargo', 'capacity']].any():
+                if row.n_tanker + row.n_cargo == value and (value or not row[['n_container', 'capacity']].any()):
+                    if value < ref / factor:
+                        print(f'警示  {name} {recent.index[-1].date()} 通行 {value:.0f} 艘，遠低於近期中位數 {ref:.0f} 艘，已採用', flush=True)
                     continue
             if ref > 0 and not ref / factor <= value <= ref * factor:
                 raise ValueError(f'{name}.{column} 最新值偏離舊值')
@@ -205,11 +212,16 @@ def fetch():
             x = re.sub(r'\s+', ' ', html.unescape(re.sub('<[^>]+>', ' ', html.unescape(i))))
             if 'PLA activities' not in x:
                 continue
-            counts = [re.search(r'\b(\d+|no)\s+' + term + r's?\b', x, re.I)
-                      for term in ('sortie', 'PLAN ship', 'official ship')]
-            if 'detected as of' not in x or not all(counts):
+            if 'detected as of' not in x:
                 raise ValueError(f'{d.date()} 公務船報告用語無法辨識')
-            R[d] = [0 if m[1].lower() == 'no' else int(m[1]) for m in counts]
+            terms = ('sortie', 'PLAN ship', 'official ship')
+            counts = [re.search(r'\b(\d+|no)\s+' + term + r's?\b', x, re.I) for term in terms]
+            # 原文遇到 0 會直接省略該項。沒有省略以外的陌生說法，才把缺少的項目當成 0。
+            rest = re.sub(r'\b(?:\d+|no)\s+(?:' + '|'.join(terms) + r')s?\b', ' | ', x, flags=re.I)
+            unknown = re.search(r'\b\d+\s+(?:[A-Za-z]+\s+){0,3}(?:ship|vessel|boat|aircraft|sortie)s?\b', rest, re.I)
+            if not any(counts) or unknown:
+                raise ValueError(f'{d.date()} 公務船報告用語無法辨識')
+            R[d] = [0 if m is None or m[1].lower() == 'no' else int(m[1]) for m in counts]
         assert len(R) >= 10, f'只讀到 {len(R)} 天'
         return upsert('db/off.csv', pd.DataFrame(R, index=['air', 'plan', 'off']).T.sort_index()).index.max().date()
 

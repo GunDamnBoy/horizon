@@ -530,6 +530,53 @@ runpy.run_path('update.py', run_name='__main__')
             key = {'pm': ['date', 'market'], 'fi': ['m']}.get(file.stem, ['date'])
             self.assertFalse(pd.read_csv(file).duplicated(key).any(), file)
 
+    def test_source_html_is_source_failure(self):
+        self.records(pd.read_csv('db/records.csv'))
+        for key, name in (('BFI82U', '外資買賣超（證交所）'), ('gamma-api', '預測市場（Polymarket）'),
+                          ('services9', '海峽通行船數（IMF PortWatch）')):
+            with self.subTest(name=name):
+                self.responses[key] = '<html>maintenance</html>'
+                self.invoke()
+                self.assertIn(name, page()['meta']['fail'])
+                self.assertNotIn('共機與船艦（國防部整理檔）', page()['meta']['fail'])
+                del self.responses[key]
+
+    def test_h4_rss_omits_zero(self):
+        texts = ['7 sorties of PLA aircraft and 6 PLAN ships', '6 PLAN ships', '5 PLAN ships and 3 official ships',
+                 '23 sorties of PLA aircraft, 6 PLAN ships and 5 official ships']
+        expected = [[7, 6, 0], [0, 6, 0], [0, 5, 3], [23, 6, 5]]
+        self.responses['air.mnd'] = ''.join(
+            f'<item><title>PLA activities</title><pubDate>{self.today - dt.timedelta(days=i)}</pubDate>{texts[i % 4]} '
+            'operating around Taiwan were detected as of 6 a.m. (UTC+8) today. '
+            '17 out of 23 sorties crossed the median line.</item>' for i in range(12))
+        self.invoke()
+        self.assertNotIn('公務船（空軍司令部）', page()['meta']['fail'])
+        rows = pd.read_csv('db/off.csv').tail(4)[['air', 'plan', 'off']].values.tolist()
+        self.assertEqual([r[1:] for r in rows[::-1]], [r[1:] for r in expected])
+
+    def test_h3_real_blockade_is_published(self):
+        tw, lu = (pd.read_csv(f'db/{n}.csv').tail(46) for n in ('taiwan', 'luzon'))
+        last = dt.date.fromisoformat(tw.date.iloc[-1])
+        drop = pd.concat([tw.tail(1)] * 10, ignore_index=True)
+        drop['date'] = [str(last + dt.timedelta(days=i + 1)) for i in range(10)]
+        for column in ('n_container', 'n_tanker', 'n_cargo', 'capacity'):
+            drop[column] = (drop[column] * .06).astype(int)
+        drop['n_total'] = drop.n_tanker + drop.n_cargo
+        self.today = last + dt.timedelta(days=12)
+        self.ports(pd.concat([tw, drop]).tail(46), lu)
+        self.invoke()
+        self.assertNotIn('海峽通行船數（IMF PortWatch）', page()['meta']['fail'])
+        self.assertLess(page()['s']['ts']['v'], 200)
+        self.assertIn('台灣海峽通行船數', summary()['lit'])
+
+    def test_h3_large_deployment_is_accepted(self):
+        r = pd.read_csv('db/records.csv')
+        self.today += dt.timedelta(days=1)
+        new = r.tail(1).assign(date=str(self.today), aircraft_total=600, ships_total=150)
+        self.records(pd.concat([r, new]))
+        self.invoke()
+        self.assertEqual((page()['air'][-1], page()['ship'][-1]), (600, 150))
+
     def test_145_rules(self):
         import itertools
         index = runpy.run_path('update.py')['index']
