@@ -31,7 +31,7 @@ const H=(i,t)=>{const e=$(i);if(e)e.innerHTML=t},md=t=>{const[,m,d]=t.split('-')
 H('h1',`<span>${ad?'飛機少了一半':A<=-10?'飛機變少':A>=10?'飛機變多':'飛機沒什麼變'}，</span><span>${B>=10?(A<=-10?'船卻更多':'船也更多'):B<=-10?(A<=-10?'船也變少':'船卻變少'):'船沒什麼變'}。</span>`);
 H('lead',`過去一年，共機比前一年${ch(A,'多','少')}，中共船艦${A<=-10&&B>=10?'反而':''}${ch(B,'多','少')}。${A<=-10&&B>=10?'只看飛機，會誤以為海峽平靜了。':''}`);
 const o=D.off.v;H('offn',`最近 28 日是每天 ${nf(o,1)} 艘，${o<2.8?'比那段期間少':o<=5?'和那段期間相當':'比那段期間更多'}。`);set('offc',nf(o,1));
-const t=(S.ts.v/S.ts.yr-1)*100,l=(S.ls.v/S.ls.yr-1)*100,low=S.ts.v<200||t<=-8;
+const t=(S.ts.v/S.ts.yr-1)*100,l=(S.ls.v/S.ls.yr-1)*100,low=D.alerts.lines.ts.on||t<=-8;
 H('tsh',low?'海峽的商船，<br>變少了。':'商船沒有<br>離開海峽。');H('tst',`和去年同期相比，台灣海峽${ch(t,'多','少')}，南邊的呂宋海峽${ch(l,'多','少')}。`+(low?(l>10?'海峽變少、南邊變多，這符合繞道的樣子，要優先查證。':'兩邊沒有同時移動，還看不出是不是繞道。'):l>10?'這不像避險繞道，因為海峽沒有明顯變少。':'沒有看到繞道的跡象。'));
 const g=D.gj.red;H('gph',g?`有 ${g} 格，<br>定位受到干擾。`:'定位訊號，<br>目前乾淨。');
 const q=D.sar,p=q.pct,x=q.ed/q.eb,df=p-q.base;H('sah',(p>=22.5&&p<27.5?'四分之一的船':p>=27.5&&p<31?'約三成的船':p>=31&&p<36?'三分之一的船':`${nf(p)}% 的船`)+'，<br>沒有回報位置。');
@@ -60,17 +60,78 @@ let o=E.map(t=>`<line x1="${X(ix(t))}" x2="${X(ix(t))}" y1="0" y2="${h-26}" stro
 [['軍演',G.m,'#ff5426','2022-07-31','2022 年 8 月軍演'],['換美金',G.u,'#3a0a1a','2025-05-04','台幣急升'],['避難包',G.b,'#8d7ab8','2025-06-15',sm?'美方提醒':'美方提醒、災難預言']].forEach(([k,L,c,t,e],r)=>{const mx=Math.max(...L),b=rh*(r+1),Y=v=>b-v/mx*(rh-34),p=X(ix(t)),R=p>w*.55;
 o+=`<path d="M0 ${b}L${L.map((v,i)=>X(i).toFixed(1)+' '+Y(v).toFixed(1)).join('L')}L${w} ${b}Z" fill="${c}"/><line x1="0" x2="${w}" y1="${b}" y2="${b}" stroke="#3a0a1a"/><text x="${r?0:p+10}" y="${b-rh+(r?32:44)}" font-size="${sm?20:26}" font-weight="900" fill="#3a0a1a" stroke="#efeaf7" stroke-width="5" paint-order="stroke">${k}</text><text x="${R?p-8:p+10}" y="${b-rh+(r?50:66)}" text-anchor="${R?'end':'start'}" font-size="14" fill="#3a0a1a" stroke="#efeaf7" stroke-width="4" paint-order="stroke">${e}</text>`});
 for(let y=2022;y<=+G.d1.slice(0,4);y++)o+=`<text x="${X(Math.max(0,ix(y+'-01-01')))}" y="${h-6}" font-size="14" fill="#3a0a1a">${y}</text>`;s.setAttribute('viewBox',`0 0 ${w} ${h}`);s.innerHTML=o};new ResizeObserver(dr).observe(s)}
-// 警戒線
-const lg=k=>{const l=D.lit[k];if(!l.length)return'還沒亮過';const[y,m]=l[l.length-1].split('-');return`亮過 ${l.length} 次，最近是 ${y} 年 ${+m} 月`};
-const L6=[['共機日均架次','28 日平均',S.air.v,20,1,lg('air'),['通知離島與航運客戶的經辦，確認聯絡窗口。','不調整部位。過去台股沒有因此下跌。','核對異地備援與人員通報名單。']],
-['共艦與公務船日均','28 日平均',S.ship.v,12,1,lg('ship'),['更新航運、港口與離岸風電客戶的停工假設。','檢視航運與保險持股的消息風險。','登錄執法事件，重新評估執法階梯。']],
-['台灣海峽通行船數','28 日平均，低於警戒線才亮',S.ts.v,200,-1,lg('ts'),['請前二十大進出口客戶回報改道與延誤。','重估出口股的交期與運費假設。','核對保單的戰爭與扣押條款。']],
-['美元兌台幣','每日',S.twd.v,33.2,1,lg('twd'),['對美元負債高的客戶做匯率壓力測試。','檢查外幣避險比率，評估外資賣壓。','確認美元流動性與交易對手額度。']],
-['美國高收益債利差，%','每日',S.hy.v,4,1,lg('hy'),['高槓桿新案改為加嚴審查。','檢視低評等債部位與現金水位。','流動性監控改為每日。']],
-['倫敦戰爭險水域名單','出現台灣才亮',null,null,1,'2026 年 8 月名單沒有台灣',['當日清查涉及台灣港口的貿易融資。','改用封控情境評估所有部位。','啟動營運持續計畫，召集應變小組。']]];
-const isLit=q=>q[2]!=null&&(q[4]>0?q[2]>=q[3]:q[2]<q[3]);set('lit',L6.filter(isLit).length);
-const lines=r=>{$('tl').innerHTML=L6.map(q=>{const d=q[3]&&q[3]%1?2:q[2]&&q[2]<100?1:0,w=q[2]==null?0:Math.min(100,(q[4]>0?q[2]/q[3]:q[3]/q[2])*100);return `<div class="tr"><div><h3>${q[0]}</h3><small>${q[1]}。${q[5]}</small></div><div class="gap"><i style="--w:${w}%"></i><span>${q[2]==null?'<b class="num">未列入</b>':`<b class="num">${nf(q[2],q[3]==4?2:d)}</b>目前`}</span><span>${q[3]==null?'警戒線：列入':`警戒線 ${nf(q[3],q[3]%1?1:0)}`}</span></div><p>${q[6][r]}</p></div>`}).join('')};lines(0);
-$$('.seg button').forEach(b=>b.addEventListener('click',()=>{$$('.seg button').forEach(x=>x.setAttribute('aria-pressed',x==b));lines(+b.dataset.r)}));
+// 警戒線與首頁共用 update.py 的判定，長條只表示離門檻的距離。
+{
+const {lines,lit,state,direct,week,jwc,disruption,pending,last}=D.alerts;
+set('lit',lit.length);
+const status={normal:'平常',watch:'觀察',escalate:'升級'}[state];
+set('state',status);
+set('home-state',status);
+set('reason',direct.length?'直接升級，'+direct.map(k=>({jwc:'戰爭險名單列入台灣',ts:'海峽 7 日平均低於 110 艘'})[k]).join('、'):'');
+set('pending',pending?'航班與空域待人工確認':'');
+if(jwc){
+  $('jwc-source').href=jwc.source;
+  set('jwc-source',`戰爭險高風險水域名單，${ymd(jwc.date)}（${jwc.circular}）`);
+}
+if(disruption){
+  $('disrupt-source').href=disruption.source;
+  set('disrupt-source',`${ymd(disruption.start)}，${disruption.detail}`);
+}
+const groups=[
+  ['事件線','',['event']],
+  ['實體中斷線','',['disrupt','ts','jwc']],
+  ['常態壓力線','只看趨勢，不列入升級',['air','ship']],
+  ['全球資金壓力線','只看金融緩衝，不列入升級',['twd','hy']]
+];
+const actions={
+  event:['聯絡離島與航運客戶，確認近期船期與交貨安排。','核對航運與航空持股，追蹤航班和航道公告。','查核航班與空域公告，記錄事件起訖日。'],
+  disrupt:['盤點受影響客戶的交貨日與還款安排。','重估受影響航線的運量與改道成本。','確認出差人員安全，安排替代交通與異地支援。'],
+  ts:['請前二十大進出口客戶回報改道與延誤。','重估出口股的交期與運費假設。','核對保單的戰爭與扣押條款。'],
+  jwc:['當日清查涉及台灣港口的貿易融資。','改用封控情境評估所有部位。','啟動營運持續計畫，召集應變小組。'],
+  air:['通知離島與航運客戶的經辦，確認聯絡窗口。','不調整部位。過去台股沒有因此下跌。','核對異地備援與人員通報名單。'],
+  ship:['更新航運、港口與離岸風電客戶的停工假設。','檢視航運與保險持股的消息風險。','登錄執法事件，重新評估執法階梯。'],
+  twd:['對美元負債高的客戶做匯率壓力測試。','檢查外幣避險比率，評估外資賣壓。','確認美元流動性與交易對手額度。'],
+  hy:['高槓桿新案改為加嚴審查。','檢視低評等債部位與現金水位。','流動性監控改為每日。']
+};
+const history=k=>{
+  const dates=D.lit[k];
+  if(!dates.length)return '還沒亮過。';
+  const [y,m]=dates.at(-1).split('-');
+  return `亮過 ${dates.length} 次，最近是 ${y} 年 ${+m} 月。`;
+};
+const notes={
+  event:'同日共機至少 30 架次、船艦至少 16 艘。亮到最後達標日後 7 天。'+
+    (last?`共 ${lines.event.episodes} 次，最近達標於 ${ymd(last)}。`:'還沒達標過。'),
+  disrupt:'亮到結束日後 7 天。'+(disruption?`最近紀錄至 ${ymd(disruption.end)}。`:'尚無紀錄。'),
+  ts:`28 日平均。2025 年 11 月亮過一次，當時有颱風。目前 7 日平均${week==null?'資料不足':' '+nf(week,2)+' 艘'}。`,
+  jwc:jwc?`${ymd(jwc.date)} 名單${lines.jwc.on?'列入':'沒有'}台灣。`:'尚無名單。',
+  air:'28 日平均。'+history('air'),ship:'28 日平均。'+history('ship'),
+  twd:'資料來自 FRED，和台北收盤價略有差異。'+history('twd'),
+  hy:'每日。'+history('hy')
+};
+const unit={air:'架次',ship:'艘',ts:'艘',hy:'%',twd:''};
+const meter=k=>{
+  const {value,limit,on}=lines[k];
+  if(limit==null){
+    const label={event:'同日達標',disrupt:'航班或空域受阻',jwc:'列入台灣'}[k];
+    return `<div class="flag"><b>${on?'亮燈':'未亮'}</b><span>${label}</span></div>`;
+  }
+  const width=Math.min(100,(k==='ts'?limit/value:value/limit)*100);
+  const v=value.toLocaleString('zh-TW',{minimumFractionDigits:2,maximumFractionDigits:k==='twd'||k==='hy'?5:2});
+  return `<div class="gap"><i style="--w:${width}%"></i><span><b class="num">${v}</b>${on?'亮燈':'未亮'}</span><span>${k==='ts'?'低於':'至少'} ${limit} ${unit[k]}</span></div>`;
+};
+const row=(k,r)=>`<div class="tr" data-on="${lines[k].on}">
+  <div><h3>${lines[k].name}${k==='ship'?'<small>執法常態化</small>':''}</h3><small>${notes[k]}</small></div>
+  ${meter(k)}<p>${k==='event'||k==='disrupt'?'<b>初擬</b>　':''}${actions[k][r]}</p></div>`;
+const render=r=>H('tl',groups.map(([title,note,keys])=>
+  `<div class="group"><h3>${title}</h3>${note?`<small>${note}</small>`:''}</div>${keys.map(k=>row(k,r)).join('')}`
+).join(''));
+render(0);
+$$('.seg button').forEach(b=>b.addEventListener('click',()=>{
+  $$('.seg button').forEach(x=>x.setAttribute('aria-pressed',x===b));
+  render(+b.dataset.r);
+}));
+}
 // 每週上下圖
 {const c=$('wk'),W=[];for(let i=5;i+7<=D.air.length;i+=7){let a=0,s=0;for(let j=i;j<i+7;j++){a+=D.air[j];s+=D.ship[j]}W.push([i,a,s])}
 let cur=W.length-1;const day=i=>new Date(Date.UTC(2022,10,16+i)),ma=Math.max(...W.map(w=>w[1])),ms=Math.max(...W.map(w=>w[2]));
