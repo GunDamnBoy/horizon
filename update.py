@@ -79,10 +79,15 @@ def validate_dates(dates):
     if dates.max().date() > TODAY:
         raise ValueError(f'未來日期 {dates.max().date()}')
 
+MANUAL = dict(disrupt=['start', 'end', 'type', 'detail', 'source'],
+              jwc=['date', 'circular', 'taiwan', 'source'])
+
 def scan_dates(repair=False):
     """Before computing any cursor, separate future rows from the active history."""
     issues, rejected = [], []
     for path in sorted(Path('db').glob('*.csv')):
+        if path.stem in MANUAL:  # 人工公告可預先登錄，只在生效日納入判定。
+            continue
         with path.open(encoding='utf-8-sig', newline='') as f:
             rows = list(csv.reader(f))
         keep = []
@@ -402,25 +407,98 @@ def gfw_grid(d):
     G = lambda k: [[round(float(o), 3), round(float(a), 3), int(v)] for (a, o), v in w.groupby(['lat', 'lon'])[k].sum().items() if v > 0]
     return dict(s=str((e - pd.Timedelta(days=29)).date()), e=str(e.date()), dark=G('dark'), ais=G('ais'))
 
+# ───── 八條警戒線。判定與歷史統計使用同一批未捨入數值 ─────
+LIMITS = dict(ts=200, air=20, ship=12, twd=33.2, hy=4)
+LINE_NAMES = dict(event='共機與船艦同日升高', disrupt='航班取消或空域劃危險區',
+                  ts='台灣海峽通行船數', jwc='倫敦戰爭險水域名單', air='共機日均架次',
+                  ship='共艦與公務船日均', twd='美元兌台幣', hy='美國高收益債利差')
+
+def event_days(records):
+    return records.index[(records.aircraft_total >= 30) & (records.ships_total >= 16)]
+
+def episodes(days, gap):
+    """以相鄰達標日的距離分次，不把延長亮燈的天數算進去。"""
+    return [f'{day:%Y-%m}' for i, day in enumerate(days)
+            if not i or (day - days[i - 1]).days >= gap]
+
+def traffic_week(traffic):
+    return traffic.rolling('7D', min_periods=7).mean()
+
+def manual_rows(name):
+    with open(f'db/{name}.csv', encoding='utf-8-sig', newline='') as f:
+        rows = csv.DictReader(f)
+        if rows.fieldnames != MANUAL[name]:
+            raise ValueError(f'{name}.csv 欄位不符')
+        for row in rows:
+            if None in row or not all(row.values()) or not row['source'].startswith('https://'):
+                raise ValueError(f'{name}.csv 第 {rows.line_num} 列格式錯誤')
+            for key in (('start', 'end') if name == 'disrupt' else ('date',)):
+                if dt.date.fromisoformat(row[key]).isoformat() != row[key]:
+                    raise ValueError(f'{name}.csv 日期必須為 YYYY-MM-DD')
+            if name == 'disrupt' and row['start'] > row['end']:
+                raise ValueError('disrupt.csv 結束日早於開始日')
+            if name == 'jwc' and row['taiwan'] not in ('0', '1'):
+                raise ValueError('jwc.csv taiwan 必須為 0 或 1')
+            yield row
+
+def alert_rules(day, records, traffic, raw):
+    """day 是台北判定日。各來源只取截至當日已知的資料。"""
+    cutoff = day.isoformat()
+    days = event_days(records.loc[:cutoff])
+    last = days[-1].date() if len(days) else None
+    event = last is not None and day <= last + 7 * DAY
+    entries = [r for r in manual_rows('disrupt') if r['start'] <= cutoff]
+    disruption = max(entries, key=lambda r: r['end'], default=None)
+    active = disruption is not None and day <= dt.date.fromisoformat(disruption['end']) + 7 * DAY
+    pending = event and not any(r['start'] <= last.isoformat() <= r['end'] for r in entries)
+    jwc = None
+    for row in manual_rows('jwc'):
+        if row['date'] <= cutoff and (jwc is None or row['date'] >= jwc['date']):
+            jwc = row
+    listed = jwc is not None and jwc['taiwan'] == '1'
+
+    lines = {k: dict(name=name) for k, name in LINE_NAMES.items()}
+    lines['event'].update(on=event, episodes=len(episodes(days, 14)))
+    lines['disrupt']['on'] = active
+    lines['jwc']['on'] = listed
+    history = {}
+    for key, limit in LIMITS.items():
+        values = raw[key].loc[:cutoff].dropna()
+        hits = values < limit if key == 'ts' else values >= limit
+        lines[key].update(on=bool(hits.iloc[-1]), value=float(values.iloc[-1]), limit=limit)
+        hits = hits.loc['2022-12-01':]
+        history[key] = episodes(hits.index[hits], 30)
+
+    # 最新一週缺日，不沿用更早的七日平均來觸發直接升級。
+    weekly = traffic_week(traffic.loc[:cutoff])
+    week = None if weekly.empty or pd.isna(weekly.iloc[-1]) else float(weekly.iloc[-1])
+    direct = ['jwc'] if listed else []
+    if week is not None and week < 110:
+        direct.append('ts')
+    physical = active or lines['ts']['on'] or listed
+    if direct or (event and physical):
+        state = 'escalate'
+    elif event or physical:
+        state = 'watch'
+    else:
+        state = 'normal'
+    return dict(state=state, lines=lines, lit=[v['name'] for v in lines.values() if v['on']],
+                pending=pending, last=last.isoformat() if last else None, direct=direct,
+                week=week, disruption=disruption, jwc=jwc), history
+
 # ───── 計算 ─────
 def build():
     S = {}; pc = lambda r: round(float((r <= r.iloc[-1]).mean()) * 100, 1)
     def add(n, x, w=1, d=2, line=110, since=START):
         x = x.dropna().astype(float); r = x.rolling(w).mean().dropna()[since:]
         S[n] = dict(v=round(float(r.iloc[-1]), d), d=str(x.index[-1].date()), p=pc(r), yr=round(float(r.asof(r.index[-1] - pd.Timedelta(days=364))), d), n=len(r), line=[round(float(q), d) for q in r.resample('W').last().dropna().iloc[-line:]]); return r
-    def lit(r, t, s):
-        """亮燈次數；中斷不到 30 天算同一次。"""
-        r = r['2022-12-01':]; on = r.index[(r >= t) if s > 0 else (r < t)]; ep = []
-        for x in on:
-            if not ep or (x - ep[-1][1]).days >= 30: ep.append([x, x])
-            ep[-1][1] = x
-        return [f'{a:%Y-%m}' for a, _ in ep]
     R = load('records'); a, s = R.aircraft_total, R.ships_total; full = pd.date_range(R.index[0], R.index[-1])
     ra, rs = add('air', a, 28), add('ship', s, 28); X = {n: add(n, load(n).v) for n in ('twd', 'vix', 'hy', 'us10')}
-    rt = add('ts', load('taiwan').n_total, 28); add('ls', load('luzon').n_total, 28); add('pcr', load('pcr').oi)
+    traffic = load('taiwan').n_total
+    rt = add('ts', traffic, 28); add('ls', load('luzon').n_total, 28); add('pcr', load('pcr').oi)
     g = load('gps'); add('gps', g.bad / (g.good + g.bad) * 100, 7, 3, 60); nw = load('gdelt'); ns = nw.m / nw.tot * 1e4; rn = add('news', ns, 7, 3, 60)
     S['news']['up'] = bool(rn.iloc[-1] > rn.iloc[-29:-1].mean()); add('gus', load('gpr').gus, 1, 1)
-    L = dict(air=lit(ra, 20, 1), ship=lit(rs, 12, 1), ts=lit(rt, 200, -1), twd=lit(X['twd'], 33.2, 1), hy=lit(X['hy'], 4, 1))
+    alerts, L = alert_rules(TODAY, R, traffic, dict(air=ra, ship=rs, ts=rt, **X))
     f = pd.read_csv('db/fi.csv', index_col='m'); r = f.net / f.tv * 100; c = r[r.index < f'{TODAY:%Y-%m}']; k = c.index[-1]
     now = f.net.get(f'{TODAY:%Y-%m}'); S['fi'] = dict(m=k, v=round(f.net[k]), rank=int((c < c[k]).sum() + 1 if f.net[k] < 0 else (c > c[k]).sum() + 1), n=len(c), now=None if now is None else round(float(now)))
     ev = R.special_event.fillna(''); Z = dict(N=['北部', '東北'], C=['中部', '西部'], SW=['西南', '南部'], SE=['東南'], E=['東部']); M = []
@@ -433,7 +511,7 @@ def build():
         tr = [r for r in csv.reader(f) if r and r[0][:2] == '20'][:-1]
     h = lambda x: .5 if x == '<1' else float(x)
     D = dict(meta=dict(built=f'{NOW:%Y-%m-%d %H:%M}', fail=FAIL), months=M[-50:], air=a.reindex(full).fillna(0).astype(int).tolist(), ship=s.reindex(full).fillna(0).astype(int).tolist(), d0=str(full[0].date()), d1=str(full[-1].date()),
-             yr=[round((w[0] / w[1] - 1) * 100), round((w[2] / w[3] - 1) * 100)], off=dict(v=round(float(o.off.iloc[-28:].mean()), 1), d=str(o.index[-1].date())), s=S, lit=L,
+             yr=[round((w[0] / w[1] - 1) * 100), round((w[2] / w[3] - 1) * 100)], off=dict(v=round(float(o.off.iloc[-28:].mean()), 1), d=str(o.index[-1].date())), s=S, lit=L, alerts=alerts,
              news=[round(float(v), 1) for v in ns.iloc[-366:]], newsd=str(ns.index[-366:][0].date()), hex=STATE['hex']['x'], gj=dict(d=STATE['hex']['d'], n=len(STATE['hex']['x']), red=sum(x[0] > 10 for x in STATE['hex']['x']), mx=int(g.red.max()), days=len(g)),
              pw=STATE['pw'], pm=STATE['pm']['x'], pmd=STATE['pm']['d'], sar=sar, gt=dict(d0=tr[0][0], d1=tr[-1][0], m=[h(r[1]) for r in tr], u=[h(r[2]) for r in tr], b=[h(r[3]) for r in tr]))
     t = json.dumps(D, ensure_ascii=False, separators=(',', ':'), allow_nan=False)   # 有缺值就停，不寫壞檔
@@ -453,9 +531,9 @@ def index(D):
     """給每日門面（daily-desk）讀的摘要；標題規則與 app.js 的首頁標題相同。"""
     A, B = D['yr']; S = D['s']; p = 'data/index.json'; old = read_json(p)['days'] if os.path.exists(p) else []
     h = ('飛機少了一半' if -55 <= A <= -45 else '飛機變少' if A <= -10 else '飛機變多' if A >= 10 else '飛機沒什麼變') + '，' + (('船卻更多' if A <= -10 else '船也更多') if B >= 10 else ('船也變少' if A <= -10 else '船卻變少') if B <= -10 else '船沒什麼變')
-    L = [('共機日均架次', S['air']['v'] >= 20), ('共艦與公務船日均', S['ship']['v'] >= 12), ('台灣海峽通行船數', S['ts']['v'] < 200), ('美元兌台幣', S['twd']['v'] >= 33.2), ('美國高收益債利差', S['hy']['v'] >= 4)]
-    O = dict(updated=D['meta']['built'], days=[dict(date=d) for d in sorted({D['meta']['built'][:10], *(x['date'] for x in old)}, reverse=True)[:60]], headline=h, asof=D['d1'], lit=[n for n, v in L if v], lines=6, stage=STATE.get('stage', 2), sources=N_SRC, sources_ok=N_SRC - len(D['meta']['fail']),
-             air=[S['air']['v'], S['air']['yr']], ship=[S['ship']['v'], S['ship']['yr']], off=D['off']['v'], ts=[S['ts']['v'], S['ts']['yr']], ls=[S['ls']['v'], S['ls']['yr']], twd=[S['twd']['v'], 33.2], hy=[S['hy']['v'], 4], gps=D['gj']['red'], dark=[D['sar']['pct'], D['sar']['base']], truce='2027-07-10')
+    alerts = D['alerts']
+    O = dict(updated=D['meta']['built'], days=[dict(date=d) for d in sorted({D['meta']['built'][:10], *(x['date'] for x in old)}, reverse=True)[:60]], headline=h, asof=D['d1'], lit=alerts['lit'], lines=len(alerts['lines']), state=alerts['state'], stage=STATE.get('stage', 2), sources=N_SRC, sources_ok=N_SRC - len(D['meta']['fail']),
+             air=[S['air']['v'], S['air']['yr']], ship=[S['ship']['v'], S['ship']['yr']], off=D['off']['v'], ts=[S['ts']['v'], S['ts']['yr']], ls=[S['ls']['v'], S['ls']['yr']], twd=[S['twd']['v'], LIMITS['twd']], hy=[S['hy']['v'], LIMITS['hy']], gps=D['gj']['red'], dark=[D['sar']['pct'], D['sar']['base']], truce='2027-07-10')
     if '--build' in sys.argv and old:
         O['days'] = old  # An offline rebuild is not a new fetch.
     os.makedirs('data', exist_ok=True)
@@ -541,6 +619,10 @@ def main():
                 if issues:
                     raise ValueError('、'.join(issues))
                 result = build()
+            for name in MANUAL:
+                path = Path(f'db/{name}.csv')
+                if path.read_bytes() != (work / path).read_bytes():
+                    raise ValueError(f'{path} 在更新期間變動，停止發布')
             publish(work)
             print('完成', *result)
     finally:

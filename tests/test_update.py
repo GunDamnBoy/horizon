@@ -51,6 +51,11 @@ class Update(unittest.TestCase):
         with tarfile.open(fileobj=io.BytesIO(FIXTURE)) as archive:
             archive.extractall('.', filter='data')
         shutil.copy2(ROOT / 'update.py', 'update.py')
+        # 61166fd predates the manual feeds. Keep these fixtures independent of later notices.
+        Path('db/disrupt.csv').write_text(
+            'start,end,type,detail,source\n2025-12-30,2025-12-30,航班,航班取消,https://example.org/flight\n')
+        Path('db/jwc.csv').write_text(
+            'date,circular,taiwan,source\n2026-09-16,JWLA-035,0,https://example.org/list\n')
         self.today = dt.date.fromisoformat(summary()['asof'])
         self.responses = {}
         self.log = io.StringIO()
@@ -204,6 +209,16 @@ class Update(unittest.TestCase):
         self.assertTrue(snapshot() == before, "previous snapshot changed")
 
     def test_m3_rebuild_preserves_payload(self):
+        # Migrate the six-line archive, checking all unrelated fields before byte comparison.
+        legacy, old_index = page(), summary()
+        self.invoke('--build')
+        current, new_index = page(), summary()
+        legacy['meta']['built'] = current['meta']['built']
+        for key in legacy:
+            self.assertEqual(legacy[key], current[key])
+        self.assertEqual(set(new_index), set(old_index) | {'state'})
+        for key in old_index.keys() - {'updated', 'lit', 'lines'}:
+            self.assertEqual(old_index[key], new_index[key])
         original = snapshot()
         self.today += dt.timedelta(days=1)
         self.invoke('--build')
@@ -532,7 +547,7 @@ runpy.run_path('update.py', run_name='__main__')
         for file in Path('db').glob('*.csv'):
             if file.stem == 'trends':
                 continue
-            key = {'pm': ['date', 'market'], 'fi': ['m']}.get(file.stem, ['date'])
+            key = {'disrupt': ['start', 'end', 'type', 'detail'], 'pm': ['date', 'market'], 'fi': ['m']}.get(file.stem, ['date'])
             self.assertFalse(pd.read_csv(file).duplicated(key).any(), file)
 
     def test_source_html_is_source_failure(self):
@@ -603,9 +618,134 @@ runpy.run_path('update.py', run_name='__main__')
         self.invoke()
         self.assertEqual((page()['air'][-1], page()['ship'][-1]), (600, 150))
 
+    def test_alert_event_days_and_episodes(self):
+        u = runpy.run_path('update.py')
+        days = u['event_days'](u['load']('records'))
+        self.assertEqual(days.strftime('%Y-%m-%d').tolist(), [
+            '2024-05-24', '2024-05-25', '2024-10-15', '2024-12-10', '2024-12-11',
+            '2024-12-12', '2025-04-02', '2025-04-03', '2025-09-13', '2025-12-30', '2025-12-31'])
+        self.assertEqual(len(u['episodes'](days, 14)), 6)
+        self.assertEqual(len(u['episodes'](pd.to_datetime(['2025-01-01', '2025-01-14', '2025-01-28']), 14)), 2)
+
+    def alerts_at(self, date, traffic=None):
+        u = runpy.run_path('update.py')
+        records = u['load']('records')
+        if traffic is None:
+            traffic = u['load']('taiwan').n_total
+        raw = dict(air=records.aircraft_total.rolling(28).mean(),
+                   ship=records.ships_total.rolling(28).mean(),
+                   ts=traffic.rolling(28).mean(), twd=u['load']('twd').v, hy=u['load']('hy').v)
+        return u['alert_rules'](dt.date.fromisoformat(date), records, traffic, raw)[0]
+
+    def test_alert_history(self):
+        for date, event, disruption, sea, state, pending in [
+            ('2025-04-03', True, False, False, 'watch', True),
+            ('2025-04-10', True, False, False, 'watch', True),
+            ('2025-04-11', False, False, False, 'normal', False),
+            ('2025-11-12', False, False, True, 'watch', False),
+            ('2025-12-30', True, True, False, 'escalate', False),
+            ('2025-12-31', True, True, False, 'escalate', True),
+            ('2026-01-06', True, True, False, 'escalate', True),
+            ('2026-01-07', True, False, False, 'watch', True),
+            ('2026-01-08', False, False, False, 'normal', False),
+        ]:
+            with self.subTest(date=date):
+                result = self.alerts_at(date)
+                self.assertEqual([result['lines'][k]['on'] for k in ('event', 'disrupt', 'ts')],
+                                 [event, disruption, sea])
+                self.assertEqual((result['state'], result['pending']), (state, pending))
+
+    def test_alert_traffic_direct(self):
+        u = runpy.run_path('update.py')
+        traffic = u['load']('taiwan').n_total
+        self.assertEqual(str(traffic.index.min().date()), '2019-01-01')
+        self.assertEqual(int((u['traffic_week'](traffic) < 110).sum()), 0)
+        # A halved last week can still leave the 28-day line off.
+        week = pd.Series([250] * 21 + [210] * 7, index=pd.date_range(end='2026-10-01', periods=28))
+        self.assertEqual(self.alerts_at('2026-10-01', week)['state'], 'normal')
+        week.iloc[-7:] //= 2
+        result = self.alerts_at('2026-10-01', week)
+        self.assertFalse(result['lines']['ts']['on'])
+        self.assertEqual((result['week'], result['state']), (105, 'escalate'))
+        week.iloc[-7:] = 110
+        self.assertEqual(self.alerts_at('2026-10-01', week)['state'], 'normal')
+
+    def test_alert_manual_inputs(self):
+        for name, row in [('jwc', '2026-10-01,TEST,1,https://example.org/list'),
+                          ('disrupt', '2099-01-01,2099-01-02,空域,測試,https://example.org/area')]:
+            path = Path(f'db/{name}.csv')
+            header, rest = read(path).split('\n', 1)
+            path.write_text(header + '\n' + row + '\n' + rest)
+        self.assertEqual(self.alerts_at('2026-09-30')['jwc']['date'], '2026-09-16')
+        before = snapshot()
+        self.invoke()
+        for file in ('db/jwc.csv', 'db/disrupt.csv'):
+            self.assertEqual(Path(file).read_bytes(), before[file])
+        alerts = page()['alerts']
+        self.assertTrue(alerts['lines']['jwc']['on'])
+        self.assertFalse(alerts['lines']['disrupt']['on'])
+        self.assertEqual(alerts['jwc']['date'], '2026-10-01')
+        self.assertEqual(summary()['state'], 'escalate')
+        self.assertEqual(summary()['lit'], alerts['lit'])
+        self.assertEqual(summary()['lines'], 8)
+
+    def test_alert_bad_manual_data_aborts_publish(self):
+        path = Path('db/jwc.csv')
+        path.write_text(read(path).replace(',0,', ',unknown,'))
+        before = snapshot()
+        with self.assertRaises(ValueError):
+            self.invoke('--build')
+        self.assertTrue(snapshot() == before)
+
+    def test_alert_incomplete_week_does_not_repeat_old_override(self):
+        traffic = pd.Series([250] * 28 + [105] * 7 + [250] * 3,
+                            index=pd.date_range(end='2026-10-01', periods=38))
+        result = self.alerts_at('2026-10-01', traffic.drop('2026-09-29'))
+        self.assertIsNone(result['week'])
+        self.assertEqual(result['direct'], [])
+
+    def test_alert_same_day_and_airspace_only(self):
+        u = runpy.run_path('update.py')
+        dates = pd.date_range('2026-09-29', periods=3)
+        records = pd.DataFrame({'aircraft_total': [30, 29, 30], 'ships_total': [15, 16, 16]}, index=dates)
+        self.assertEqual(u['event_days'](records).tolist(), [dates[-1]])
+        with open('db/disrupt.csv', 'a') as f:
+            f.write('2026-10-01,2026-10-03,空域,測試,https://example.org/airspace\n')
+        for date, state in [('2026-09-30', 'normal'), ('2026-10-01', 'watch'),
+                            ('2026-10-10', 'watch'), ('2026-10-11', 'normal')]:
+            self.assertEqual(self.alerts_at(date)['state'], state, date)
+
+    def test_alert_display(self):
+        self.invoke('--build')
+        cases = []
+        for date in ('2025-04-03', '2025-12-30', '2025-12-31', '2026-10-01'):
+            result = self.alerts_at(date)
+            cases.append([page()['yr'], {}, summary()['headline'], len(result['lit']), result])
+        path = Path('db/jwc.csv')
+        path.write_text(read(path).replace(',0,', ',1,'))
+        self.invoke('--build')
+        result = page()['alerts']
+        self.assertEqual(result['direct'], ['jwc'])
+        self.assertEqual(summary()['state'], 'escalate')
+        cases.append([page()['yr'], {}, summary()['headline'], len(result['lit']), result])
+        subprocess.run(['node', ROOT / 'tests/rules.cjs'], text=True,
+                       input=json.dumps(cases), check=True)
+
+    def test_alert_unrounded_fred(self):
+        self.fred(DEXTAUS=33.199, BAMLH0A0HYM2=3.999)
+        self.invoke()
+        self.assertEqual([summary()[k][0] for k in ('twd', 'hy')], [33.2, 4])
+        for k in ('twd', 'hy'):
+            self.assertFalse(page()['alerts']['lines'][k]['on'])
+        self.assertEqual(summary()['state'], 'normal')
+
     def test_145_rules(self):
         import itertools
-        index = runpy.run_path('update.py')['index']
+        u = runpy.run_path('update.py')
+        self.invoke('--build')
+        index = u['index']
+        records = u['load']('records')
+        traffic = u['load']('taiwan').n_total
         data = page()
         cases = []
         lines = dict(air=20, ship=12, ts=200, twd=33.2, hy=4)
@@ -616,9 +756,17 @@ runpy.run_path('update.py', run_name='__main__')
             values = {**inactive, **changes}
             for key, value in values.items():
                 data['s'][key]['v'] = value
+            raw = {k: pd.Series([v], index=[pd.Timestamp(self.today)]) for k, v in values.items()}
+            alerts, history = u['alert_rules'](self.today, records, traffic, raw)
+            data.update(alerts=alerts, lit=history)
             index(data)
             result = summary()
-            cases.append([[a, b], values, result['headline'], len(result['lit'])])
+            expected = {key for key, t in lines.items()
+                        if (values[key] < t if key == 'ts' else values[key] >= t)}
+            self.assertEqual({k for k, v in alerts['lines'].items() if v['on']}, expected)
+            self.assertEqual(result['state'], 'watch' if 'ts' in expected else 'normal')
+            self.assertEqual(len(result['lit']), len(expected))
+            cases.append([[a, b], values, result['headline'], len(expected), alerts])
 
         for a, b in itertools.product(
                 [-56, -55, -54, -50, -46, -45, -44, -11, -10, -9, 0, 9, 10, 11],
