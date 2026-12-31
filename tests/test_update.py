@@ -9,6 +9,7 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import time
 import unittest
@@ -18,7 +19,11 @@ import pandas as pd
 import requests
 
 ROOT = Path(__file__).resolve().parents[1]
+# 測試資料固定在這個提交，不受每日更新影響。需要完整的 git 歷史。
+BASE = '61166fd8f7af52105474b732506fe7bb9429fbbb'
 DateTime = dt.datetime
+FIXTURE = subprocess.run(['git', '-C', str(ROOT), 'archive', BASE, 'db', 'data', 'data.js'],
+                         check=True, capture_output=True).stdout
 
 
 def read(path):
@@ -43,10 +48,9 @@ class Update(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.enterContext(contextlib.chdir(temp.name))
-        for name in ('db', 'data'):
-            shutil.copytree(ROOT / name, name)
-        for name in ('update.py', 'data.js'):
-            shutil.copy2(ROOT / name, name)
+        with tarfile.open(fileobj=io.BytesIO(FIXTURE)) as archive:
+            archive.extractall('.', filter='data')
+        shutil.copy2(ROOT / 'update.py', 'update.py')
         self.today = dt.date.fromisoformat(summary()['asof'])
         self.responses = {}
         self.log = io.StringIO()
@@ -316,7 +320,8 @@ class Update(unittest.TestCase):
     def rss(self, text):
         self.responses['air.mnd'] = ''.join(
             f'<item><pubDate>{self.today - dt.timedelta(days=i)}</pubDate>'
-            f'PLA activities detected as of 5 sorties 6 PLAN ships {text}</item>'
+            f'PLA activities: 5 sorties of PLA aircraft, 6 PLAN ships and {text} operating around Taiwan '
+            'were detected as of 6 a.m. (UTC+8) today.</item>'
             for i in range(15))
 
     def test_h4_rss_unknown_phrase(self):
@@ -552,7 +557,7 @@ runpy.run_path('update.py', run_name='__main__')
         self.invoke()
         self.assertNotIn('公務船（空軍司令部）', page()['meta']['fail'])
         rows = pd.read_csv('db/off.csv').tail(4)[['air', 'plan', 'off']].values.tolist()
-        self.assertEqual([r[1:] for r in rows[::-1]], [r[1:] for r in expected])
+        self.assertEqual(rows[::-1], expected)
 
     def test_h3_real_blockade_is_published(self):
         tw, lu = (pd.read_csv(f'db/{n}.csv').tail(46) for n in ('taiwan', 'luzon'))
@@ -568,6 +573,27 @@ runpy.run_path('update.py', run_name='__main__')
         self.assertNotIn('海峽通行船數（IMF PortWatch）', page()['meta']['fail'])
         self.assertLess(page()['s']['ts']['v'], 200)
         self.assertIn('台灣海峽通行船數', summary()['lit'])
+
+    def test_h3_real_drop_without_overlap(self):
+        tw, lu = (pd.read_csv(f'db/{n}.csv') for n in ('taiwan', 'luzon'))
+        tw.iloc[:-60].to_csv('db/taiwan.csv', index=False)
+        drop = tw.tail(46).copy()
+        for column in ('n_container', 'n_tanker', 'n_cargo', 'capacity'):
+            drop[column] = (drop[column] * .06).astype(int)
+        drop['n_total'] = drop.n_tanker + drop.n_cargo
+        self.ports(drop, lu.tail(46))
+        self.invoke()
+        self.assertNotIn('海峽通行船數（IMF PortWatch）', page()['meta']['fail'])
+        self.assertLess(page()['s']['ts']['v'], 200)
+
+    def test_gdelt_not_due_is_not_failure(self):
+        name = '中台新聞量（GDELT）'
+        last = pd.read_csv('db/gdelt.csv').date.iloc[-1]
+        self.today = dt.date.fromisoformat(last) + dt.timedelta(days=2)
+        self.invoke(hour=10)
+        self.assertNotIn(name, page()['meta']['fail'])
+        self.invoke(hour=21)
+        self.assertIn(name, page()['meta']['fail'])
 
     def test_h3_large_deployment_is_accepted(self):
         r = pd.read_csv('db/records.csv')
