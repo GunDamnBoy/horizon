@@ -156,6 +156,8 @@ def validate_batch(name, new, old):
         # 有重疊日期時只比同一天的新舊值，新增的日子可能是真的大幅變動。
         overlap = recent.reindex(baseline.index).dropna()
         compared = recent if overlap.empty else overlap
+        if name in ('taiwan', 'luzon') and overlap.empty and (new.n_tanker + new.n_cargo == new[column]).all():
+            compared = recent.iloc[:0]     # 全是新日子而且分項與總數相符，視為真實變動
         if len(compared) >= 7:
             ref = baseline.mean()
             if ref > 0 and not ref / 4 <= compared.mean() <= ref * 4:
@@ -214,6 +216,8 @@ def fetch():
                 continue
             if 'detected as of' not in x:
                 raise ValueError(f'{d.date()} 公務船報告用語無法辨識')
+            # 只讀「detected as of」之前的總數，後文的越線架次不能當成總架次。
+            x = x.split('detected as of')[0]
             terms = ('sortie', 'PLAN ship', 'official ship')
             counts = [re.search(r'\b(\d+|no)\s+' + term + r's?\b', x, re.I) for term in terms]
             # 原文遇到 0 會直接省略該項。沒有省略以外的陌生說法，才把缺少的項目當成 0。
@@ -339,8 +343,10 @@ def fetch():
             try: r = one(d)
             except Exception: bad += 1; continue
             if r[1] > 1000: upsert('db/gdelt.csv', pd.DataFrame({'tot': r[1], 'm': r[2]}, index=[pd.to_datetime(d)]))
-        if days and bad == len(days): raise RuntimeError('新的日子都抓不到')
-        return load('gdelt').index.max().date()
+        # 每日檔在次日（UTC）才發布。台北次日 20:00 以後還抓不到，才算來源失敗。
+        due = (NOW - dt.timedelta(hours=44)).date()
+        if bad == len(days) and any(d <= due for d in days): raise RuntimeError('新的日子都抓不到')
+        return f"{load('gdelt').index.max().date()}{'，下一天尚未發布' if days and bad == len(days) else ''}"
 
     @step('即時發電（台電）')
     def _():
