@@ -27,7 +27,7 @@ set('gn',D.gj.n);set('gr',D.gj.red);set('gx',D.gj.mx);set('gy',D.gj.days);set('p
 set('sf',nf(D.sar.f));set('st',nf(D.sar.t));set('sp',D.sar.pm);set('se',D.sar.east);set('sd',D.sar.days);
 // 跟著資料走的文字
 const H=(i,t)=>{const e=$(i);if(e)e.innerHTML=t},md=t=>{const[,m,d]=t.split('-');return`${+m} 月 ${+d} 日`},ymd=t=>`${t.slice(0,4)} 年 ${md(t)}`,ch=(x,u,d)=>Math.abs(x)<3?'差不多':(x>0?u:d)+` ${nf(Math.abs(x))}%`;
-{const[A,B]=D.yr,ad=A<=-45&&A>=-55;set('asof',D.d1.replace(/-/g,'.'));
+{const[A,B]=D.yr,ad=A<=-45&&A>=-55;set('asof',D.d1.replace(/-/g,'.'));set('asof2',D.d1.replace(/-/g,'.'));
 H('h1',`<span>${ad?'飛機少了一半':A<=-10?'飛機變少':A>=10?'飛機變多':'飛機沒什麼變'}，</span><span>${B>=10?(A<=-10?'船卻更多':'船也更多'):B<=-10?(A<=-10?'船也變少':'船卻變少'):'船沒什麼變'}。</span>`);
 H('lead',`過去一年，共機比前一年${ch(A,'多','少')}，中共船艦${A<=-10&&B>=10?'反而':''}${ch(B,'多','少')}。${A<=-10&&B>=10?'只看飛機，會誤以為海峽平靜了。':''}`);
 const o=D.off.v;H('offn',`最近 28 日是每天 ${nf(o,1)} 艘，${o<2.8?'比那段期間少':o<=5?'和那段期間相當':'比那段期間更多'}。`);set('offc',nf(o,1));

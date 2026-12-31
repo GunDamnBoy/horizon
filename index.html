@@ -27,7 +27,7 @@ h2{font:900 clamp(36px,6.6vw,104px)/1.08 var(--d);letter-spacing:-.045em;text-wr
 <body>
 
 <style>
-.mark small{display:inline-block;font:500 14px/1.25 "Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif;letter-spacing:0;margin-left:14px;padding-left:14px;border-left:1px solid currentColor;vertical-align:.2em}@media(min-width:761px) and (max-width:1180px){.mark small{display:none}}@media(max-width:760px){.mark small{display:none}}
+.mark small{display:inline-block;font:500 14px/1.25 "Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif;letter-spacing:0;margin-left:14px;padding-left:14px;border-left:1px solid currentColor;vertical-align:.2em}@media(min-width:761px) and (max-width:1180px){.mark small{display:none}}.as2{display:none}@media(max-width:760px){.mark small{margin-left:10px;padding-left:10px}.top>span{display:none}.as2{display:block;margin-top:10px;font-size:14px;opacity:.86}}
 .stage{position:relative;background:var(--night)}
 .view{position:sticky;top:0;height:100vh;height:100svh;overflow:hidden;background:var(--night) center/cover no-repeat}
 .view canvas{display:block;width:100%;height:100%}
@@ -59,7 +59,7 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:12px;heigh
 <div class="step" data-k="0">
 <header class="top"><a class="mark" href="#sea">海天線 <i>Horizon</i><small>台海風險監測</small></a><nav><a href="#step">執法階梯</a><a href="#ask">五個檢驗</a><a href="#line">警戒線</a><a href="#fast">高頻資料</a><a href="#july">七月十日</a></nav><span><b style="font-weight:400">每日更新，</b>資料至 <span id="asof">—</span></span></header>
 <h1 id="h1"><span>飛機少了一半，</span><span>船卻更多。</span></h1>
-<div class="lead"><p><span id="lead"></span>執法壓力在五階中的第二階，八條警戒線亮了 <b id="lit">—</b> 條，目前狀態為「<b id="home-state">—</b>」。</p>
+<div class="lead"><p><span id="lead"></span>執法壓力在五階中的第二階，八條警戒線亮了 <b id="lit">—</b> 條，目前狀態為「<b id="home-state">—</b>」。<span class="as2">資料至 <span id="asof2">—</span></span></p>
 <div class="cd"><div class="num" data-cd>—</div><p>天後<br>美中貿易休兵到期</p></div></div>
 </div>
 <div class="step" data-k="1"><div class="panel">
@@ -270,6 +270,6 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:12px;heigh
 <script src="data.js?v=3"></script>
 <script src="map.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-<script src="app.js?v=3"></script>
+<script src="app.js?v=4"></script>
 </body>
 </html>
