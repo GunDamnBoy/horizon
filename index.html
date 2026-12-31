@@ -4,7 +4,8 @@
 <meta charset="utf-8">
 <meta name="robots" content="noindex,nofollow,noarchive">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>海天線</title>
+<title>海天線 Horizon｜台海風險監測</title>
+<meta name="apple-mobile-web-app-title" content="海天線">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3CclipPath id='c'%3E%3Crect width='64' height='64' rx='14'/%3E%3C/clipPath%3E%3Cg clip-path='url(%23c)'%3E%3Cpath d='M0 0h64v64H0z' fill='%235a1129'/%3E%3Cpath d='M0 38h64v26H0z' fill='%231a050d'/%3E%3Cpath d='M7 38h50' stroke='%23efeaf7' stroke-width='5' stroke-linecap='round'/%3E%3Ccircle cx='43' cy='20' r='7' fill='%23ff5426'/%3E%3Ccircle cx='21' cy='51' r='4.5' fill='%23d3c9e8'/%3E%3C/g%3E%3C/svg%3E"><link rel="apple-touch-icon" href="icon-180.png">
 <meta name="claude:search" content="海天線（Horizon），台灣周邊海空活動、航運與金融市場的觀測網站。畫面中央是一座立體台灣，海面上的五十圈線條代表五十個月的共機活動，可拖曳月份觀看。往下有五個檢驗、市場反應、高頻資料清單與三種情境。深酒紅與淡紫配色，類似互動專題報導或風險儀表板。">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -26,6 +27,7 @@ h2{font:900 clamp(36px,6.6vw,104px)/1.08 var(--d);letter-spacing:-.045em;text-wr
 <body>
 
 <style>
+.mark small{display:inline-block;font:500 14px/1.25 "Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif;letter-spacing:0;margin-left:14px;padding-left:14px;border-left:1px solid currentColor;vertical-align:.2em}@media(min-width:761px) and (max-width:1180px){.mark small{display:none}}@media(max-width:760px){.mark small{display:none}}
 .stage{position:relative;background:var(--night)}
 .view{position:sticky;top:0;height:100vh;height:100svh;overflow:hidden;background:var(--night) center/cover no-repeat}
 .view canvas{display:block;width:100%;height:100%}
@@ -55,7 +57,7 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:12px;heigh
 <div class="view" id="view"><canvas id="gl" role="img" aria-label="立體台灣地形，海面上有五十圈線條向外擴張。西南方向的圈距最寬，代表共機最常進入西南空域。"></canvas></div>
 <div class="steps">
 <div class="step" data-k="0">
-<header class="top"><a class="mark" href="#sea">海天線 <i>Horizon</i></a><nav><a href="#step">執法階梯</a><a href="#ask">五個檢驗</a><a href="#line">警戒線</a><a href="#fast">高頻資料</a><a href="#july">七月十日</a></nav><span><b style="font-weight:400">每日更新，</b>資料至 <span id="asof">—</span></span></header>
+<header class="top"><a class="mark" href="#sea">海天線 <i>Horizon</i><small>台海風險監測</small></a><nav><a href="#step">執法階梯</a><a href="#ask">五個檢驗</a><a href="#line">警戒線</a><a href="#fast">高頻資料</a><a href="#july">七月十日</a></nav><span><b style="font-weight:400">每日更新，</b>資料至 <span id="asof">—</span></span></header>
 <h1 id="h1"><span>飛機少了一半，</span><span>船卻更多。</span></h1>
 <div class="lead"><p><span id="lead"></span>執法壓力在五階中的第二階，八條警戒線亮了 <b id="lit">—</b> 條，目前狀態為「<b id="home-state">—</b>」。</p>
 <div class="cd"><div class="num" data-cd>—</div><p>天後<br>美中貿易休兵到期</p></div></div>
