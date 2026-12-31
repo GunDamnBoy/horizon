@@ -361,7 +361,9 @@ def fetch():
         for r in j['aaData']:
             m = re.search(r'\(([\d.]+)%', r['淨發電量(MW)'])
             if '小計' in r['機組名稱'] and m: k = nm.get(r['機組類型'], r['機組類型']); f[k] = f.get(k, 0) + float(m[1])
-        assert 95 < sum(f.values()) < 105 and '天然氣' in f, f'占比合計 {sum(f.values()):.0f}%'
+        # 台電的分母已扣掉抽水與電池充電的用電，白天太陽能多時各類合計會超過 100%。這裡換算成占總發電量的比重。
+        total = sum(f.values()); assert 95 < total < 125 and '天然氣' in f, f'占比合計 {total:.0f}%'
+        f = {k: v / total * 100 for k, v in f.items()}
         r = json.loads(get(B + 'd006020/001.json').content.decode('utf-8-sig')); res = next(float(q['fore_peak_resv_rate']) for q in r['records'] if 'fore_peak_resv_rate' in q)
         validate_dates([j['DateTime'][:10]])
         STATE['pw'] = dict(t=j['DateTime'], mix={k: round(v, 1) for k, v in f.items() if abs(v) >= .05}, res=res); return j['DateTime']
