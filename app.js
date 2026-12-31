@@ -102,7 +102,7 @@ const history=k=>{
 const notes={
   event:'同日共機至少 30 架次、船艦至少 16 艘。亮到最後達標日後 7 天。'+
     (last?`共 ${lines.event.episodes} 次，最近達標於 ${ymd(last)}。`:'還沒達標過。'),
-  disrupt:'亮到結束日後 7 天。'+(disruption?`最近紀錄至 ${ymd(disruption.end)}。`:'尚無紀錄。'),
+  disrupt:'台灣航班因軍事活動取消，或台灣周邊空域劃危險區才算，保留區不算。亮到結束日後 7 天。'+(disruption?`最近紀錄至 ${ymd(disruption.end)}。`:'尚無紀錄。'),
   ts:`28 日平均。2025 年 11 月亮過一次，當時有颱風。目前 7 日平均${week==null?'資料不足':' '+nf(week,2)+' 艘'}。`,
   jwc:jwc?`${ymd(jwc.date)} 名單${lines.jwc.on?'列入':'沒有'}台灣。`:'尚無名單。',
   air:'28 日平均。'+history('air'),ship:'28 日平均。'+history('ship'),
