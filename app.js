@@ -29,7 +29,7 @@ set('sf',nf(D.sar.f));set('st',nf(D.sar.t));set('sp',D.sar.pm);set('se',D.sar.ea
 const H=(i,t)=>{const e=$(i);if(e)e.innerHTML=t},md=t=>{const[,m,d]=t.split('-');return`${+m} 月 ${+d} 日`},ymd=t=>`${t.slice(0,4)} 年 ${md(t)}`,ch=(x,u,d)=>Math.abs(x)<3?'差不多':(x>0?u:d)+` ${nf(Math.abs(x))}%`;
 {const[A,B]=D.yr,ad=A<=-45&&A>=-55;set('asof',D.d1.replace(/-/g,'.'));set('asof2',D.d1.replace(/-/g,'.'));
 H('h1',`<span>${ad?'飛機少了一半':A<=-10?'飛機變少':A>=10?'飛機變多':'飛機沒什麼變'}，</span><span>${B>=10?(A<=-10?'船卻更多':'船也更多'):B<=-10?(A<=-10?'船也變少':'船卻變少'):'船沒什麼變'}。</span>`);
-H('lead',`過去一年，共機比前一年${ch(A,'多','少')}，中共船艦${A<=-10&&B>=10?'反而':''}${ch(B,'多','少')}。${A<=-10&&B>=10?'只看飛機，會誤以為海峽平靜了。':''}`);
+{const w=(x,i)=>x.slice(x.length-364*(i+1),x.length-364*i).reduce((p,q)=>p+q,0);if(D.air.length>=728)H('leadn',`比較的是最近 52 週和再前面 52 週：共機 ${nf(w(D.air,0))} 對 ${nf(w(D.air,1))} 架次。`)}H('lead',`過去一年，共機比前一年${ch(A,'多','少')}，中共船艦${A<=-10&&B>=10?'反而':''}${ch(B,'多','少')}。${A<=-10&&B>=10?'只看飛機，會誤以為海峽平靜了。':''}`);
 const o=D.off.v;H('offn',`最近 28 日是每天 ${nf(o,1)} 艘，${o<2.8?'比那段期間少':o<=5?'和那段期間相當':'比那段期間更多'}。`);set('offc',nf(o,1));
 const t=(S.ts.v/S.ts.yr-1)*100,l=(S.ls.v/S.ls.yr-1)*100,low=D.alerts.lines.ts.on||t<=-8;
 H('tsh',low?'海峽的商船，<br>變少了。':'商船沒有<br>離開海峽。');H('tst',`和去年同期相比，台灣海峽${ch(t,'多','少')}，南邊的呂宋海峽${ch(l,'多','少')}。`+(low?(l>10?'海峽變少、南邊變多，這符合繞道的樣子，要優先查證。':'兩邊沒有同時移動，還看不出是不是繞道。'):l>10?'這不像避險繞道，因為海峽沒有明顯變少。':'沒有看到繞道的跡象。'));
@@ -38,7 +38,7 @@ const q=D.sar,p=q.pct,x=q.ed/q.eb,df=p-q.base;H('sah',(p>=22.5&&p<27.5?'四分�
 set('sea2',`東部平均每天 ${nf(q.ed,1)} 次，2026 年 5 月以後的平均是 ${nf(q.eb,1)} 次，`+(x>=1.5?'明顯偏多，要留意是否集結。':'沒有看到集結。'));set('sab',Math.abs(df)<4?'目前屬於正常範圍。':df>0?`目前高出 ${nf(df)} 個百分點。`:`目前低了 ${nf(-df)} 個百分點。`);set('sad',`${ymd(q.s)}至 ${md(q.e)}`);
 set('gum',+S.gus.d.slice(5,7));const f=S.fi,mo=+f.m.slice(5),sell=f.v<0;set('fil',`外資 ${mo} 月${sell?'賣':'買'}超台股`);set('fnov',nf(Math.abs(f.v)));H('fit',`單位是億元。占成交值的比重，在 ${f.n} 個月裡排第 ${f.rank} 高。${f.now==null?'':`${mo%12+1} 月累計${f.now<0?'賣':'買'}超 ${nf(Math.abs(f.now))} 億元。`}`);
 set('hyt',S.hy.p>=70?'信用市場要求的補償偏高。':S.hy.p<=30?'信用市場目前放鬆。':'信用市場大致平穩。');set('pct',S.pcr.p<=30?'賣權布局偏少，市場的保護不厚。':S.pcr.p>=70?'賣權布局偏多，市場已在避險。':'賣權布局接近平常。');
-const w=D.pw,gs=w.mix['天然氣'],hh=+w.t.slice(11,13),c=['','一','二','三','四','五','六','七','八','九'][Math.round(gs/10)];H('pwh',`${c}成的電，靠天然氣。`);set('pwt',`${md(w.t.slice(0,10))} ${w.t.slice(11,16)}`);set('pws',hh>=18||hh<6?'入夜後太陽能歸零，天然氣占比會比白天高。':hh>=9&&hh<16?'白天有太陽能，天然氣占比會比晚上低。':'');set('prt',w.res>=10?'供電充裕':w.res>=6?'供電吃緊':'供電警戒');
+const w=D.pw,gs=w.mix['天然氣'],hh=+w.t.slice(11,13),c=['','一','二','三','四','五','六','七','八','九'][Math.round(gs/10)];H('pwh',`${Math.abs(gs-Math.round(gs/10)*10)<1?'':gs<Math.round(gs/10)*10?'將近':'超過'}${c}成的電，靠天然氣。`);set('pwt',`${md(w.t.slice(0,10))} ${w.t.slice(11,16)}`);set('pws',hh>=18||hh<6?'入夜後太陽能歸零，天然氣占比會比白天高。':hh>=9&&hh<16?'白天有太陽能，天然氣占比會比晚上低。':'');set('prt',w.res>=10?'供電充裕':w.res>=6?'供電吃緊':'供電警戒');
 const pv=D.pm.find(z=>z[0].startsWith('封鎖')&&z[0].includes('6 月'));set('pmv',nf(pv[2]/1e4,pv[2]<1e5?1:0));set('pmd',`${ymd(D.pmd)}`);set('nwt',S.news.up?'，比前四週熱':'，比前四週冷');
 const F=D.meta.fail;set('stat',`最近一次更新是台北時間 ${D.meta.built}。`+(F.length?`這次沒抓到、沿用舊值的有：${F.join('、')}。`:'所有來源都更新成功。'))}
 if($('mb')){const m=D.sar.mon,k=m.findIndex(q=>q[0]=='2026-04');$('mb').innerHTML=m.map((q,i)=>`<i class="${i>=k?'n':''}" style="--h:${q[1]*3}%"></i>`).join('')+`<span style="left:0">2024.11，${nf(m[0][1])}%</span><span style="left:${k/m.length*100}%">換資料商</span><span style="right:0">${nf(m[m.length-1][1])}%</span>`}
